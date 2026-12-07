@@ -8,3 +8,10 @@ build/
 test_data/
 output/
 판결문*/
+*.csv
+분석결과_*
+공유용요약_*
+*.png
+*.jpg
+*.jpeg
+*.log
