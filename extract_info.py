@@ -13,18 +13,41 @@ os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 _ocr_engine = None
 
 
+def model_dir(name):
+    """OCR 모델 폴더 위치를 찾는다. exe로 실행 중이면 프로그램에 포함된 models 폴더를 쓴다."""
+    candidates = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        candidates.append(os.path.join(base, "models", name))
+    if not getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", name))
+        candidates.append(os.path.join(os.path.expanduser("~"), ".paddlex", "official_models", name))
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return None
+
+
 def get_ocr():
-    """OCR 엔진은 한 번만 만들어 계속 재사용한다."""
     global _ocr_engine
     if _ocr_engine is None:
         from paddleocr import PaddleOCR
-        _ocr_engine = PaddleOCR(
-            text_detection_model_name="PP-OCRv5_mobile_det",
-            text_recognition_model_name="korean_PP-OCRv5_mobile_rec",
+        det, rec = "PP-OCRv5_mobile_det", "korean_PP-OCRv5_mobile_rec"
+        det_dir, rec_dir = model_dir(det), model_dir(rec)
+        if getattr(sys, "frozen", False) and not (det_dir and rec_dir):
+            raise RuntimeError("프로그램에 포함된 OCR 모델 폴더를 찾지 못했습니다")
+        kwargs = dict(
+            text_detection_model_name=det,
+            text_recognition_model_name=rec,
             use_doc_orientation_classify=False,
             use_doc_unwarping=False,
             use_textline_orientation=False,
         )
+        if det_dir:
+            kwargs["text_detection_model_dir"] = det_dir
+        if rec_dir:
+            kwargs["text_recognition_model_dir"] = rec_dir
+        _ocr_engine = PaddleOCR(**kwargs)
     return _ocr_engine
 
 

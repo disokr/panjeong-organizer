@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pypdfium2 as pdfium
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtGui import QColor, QImage, QPixmap, QPalette, QColor
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QProgressBar,
@@ -447,10 +447,20 @@ class MainTab(QWidget):
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
-        hint = QLabel("PDF 파일이나 폴더를 이 화면 어디에든 끌어다 놓으세요  |  "
-                      "[분석] 후 표를 확인·수정하고 [정리 실행]으로 복사합니다 (원본은 그대로)")
+        hint = QLabel("① [파일 추가] 또는 [폴더 추가]로 PDF를 불러오세요 (끌어다 놓아도 됩니다)  →  "
+                      "② [분석]  →  ③ 표를 확인·수정  →  ④ [정리 실행]으로 복사 (원본은 그대로)")
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
+
+        add_row = QHBoxLayout()
+        self.add_file_button = QPushButton("파일 추가")
+        self.add_folder_button = QPushButton("폴더 추가")
+        self.add_file_button.clicked.connect(self.choose_files)
+        self.add_folder_button.clicked.connect(self.choose_folder)
+        add_row.addWidget(self.add_file_button)
+        add_row.addWidget(self.add_folder_button)
+        add_row.addStretch()
+        layout.addLayout(add_row)
         self.count_label = QLabel("불러온 PDF: 0개")
         layout.addWidget(self.count_label)
 
@@ -518,7 +528,8 @@ class MainTab(QWidget):
         self.pause_state = "running"
         self.stopping = False
         self.analyze_button.setEnabled(not busy)
-        self.copy_button.setEnabled(not busy)
+        self.add_file_button.setEnabled(not busy)
+        self.add_folder_button.setEnabled(not busy)
         self.pause_button.setEnabled(busy)
         self.stop_button.setEnabled(busy)
         self.pause_button.setText("일시중지")
@@ -645,6 +656,19 @@ class MainTab(QWidget):
         self._loading = was_loading
 
     # ----- 파일 불러오기 -----
+    def choose_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "분석할 PDF 파일을 선택하세요 (여러 개 선택 가능)", "",
+            "PDF 파일 (*.pdf);;모든 파일 (*)")
+        if paths:
+            self.add_paths(paths)
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "PDF가 들어 있는 폴더를 선택하세요 (안쪽 폴더의 PDF도 모두 불러옵니다)")
+        if folder:
+            self.add_paths([folder])
+
     def add_paths(self, paths):
         if self.mode is not None:
             return
@@ -817,12 +841,18 @@ class MainTab(QWidget):
         if self.mode is not None:
             return
         if not self.files:
-            self.count_label.setText("먼저 PDF를 불러오세요.")
+            QMessageBox.information(self, "분석할 파일 없음",
+                                    "분석할 파일이 없습니다.\n\n"
+                                    "[파일 추가] 또는 [폴더 추가] 버튼을 누르거나,\n"
+                                    "PDF 파일을 이 창에 끌어다 놓아 주세요.")
             return
         pending = [p for row, p in enumerate(self.files)
                    if self.cell(row, STATUS_COL) == "대기"]
         if not pending:
-            self.count_label.setText("새로 분석할 파일이 없습니다 (이미 분석한 파일은 다시 분석하지 않습니다)")
+            QMessageBox.information(self, "분석할 파일 없음",
+                                    "새로 분석할 파일이 없습니다.\n\n"
+                                    "이미 분석한 파일은 다시 분석하지 않습니다.\n"
+                                    "새 PDF를 추가한 뒤 눌러 주세요.")            
             return
         self.set_mode("analysis")
         self.begin_progress(len(pending))
@@ -859,7 +889,10 @@ class MainTab(QWidget):
         if self.mode is not None:
             return
         if not self.files:
-            self.count_label.setText("먼저 PDF를 불러오고 분석하세요.")
+            QMessageBox.information(self, "정리 실행",
+                                    "정리할 파일이 없습니다.\n\n"
+                                    "[파일 추가] 또는 [폴더 추가]로 PDF를 불러온 뒤\n"
+                                    "[분석]을 먼저 실행하세요.")
             return
         self.refresh_plan()
         jobs = []
@@ -985,6 +1018,24 @@ class MainWindow(QTabWidget):
 
 
 app = QApplication(sys.argv)
+app.setStyle("Fusion")
+light = QPalette()
+light.setColor(QPalette.Window, QColor(240, 240, 240))
+light.setColor(QPalette.WindowText, QColor(0, 0, 0))
+light.setColor(QPalette.Base, QColor(255, 255, 255))
+light.setColor(QPalette.AlternateBase, QColor(245, 245, 245))
+light.setColor(QPalette.ToolTipBase, QColor(255, 255, 255))
+light.setColor(QPalette.ToolTipText, QColor(0, 0, 0))
+light.setColor(QPalette.Text, QColor(0, 0, 0))
+light.setColor(QPalette.Button, QColor(240, 240, 240))
+light.setColor(QPalette.ButtonText, QColor(0, 0, 0))
+light.setColor(QPalette.PlaceholderText, QColor(120, 120, 120))
+light.setColor(QPalette.Highlight, QColor(48, 140, 198))
+light.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
+light.setColor(QPalette.Disabled, QPalette.Text, QColor(130, 130, 130))
+light.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(130, 130, 130))
+light.setColor(QPalette.Disabled, QPalette.WindowText, QColor(130, 130, 130))
+app.setPalette(light)
 window = MainWindow()
 window.show()
 sys.exit(app.exec())
