@@ -186,8 +186,12 @@ class SettingsTab(QWidget):
         self.fail_combo.addItems(["'검토 필요' 폴더로 보냄 (권장)", "옮기지 않고 목록에만 표시"])
         form.addRow("분류 실패 시", self.fail_combo)
         self.copy_combo = QComboBox()
-        self.copy_combo.addItems(["복사 (원본 유지, 권장)"])
+        self.copy_combo.addItems(["복사 (원본 유지, 권장)", "이동 (원본이 정리된 위치로 옮겨짐)"])
         form.addRow("파일 처리", self.copy_combo)
+        self.move_note = QLabel("※ 이동하면 원래 자리에서 파일이 사라집니다. 정리 후 기록 파일이 만들어지며, "
+                                "정리 탭의 [이동 되돌리기]로 원래 자리로 돌려놓을 수 있습니다.")
+        self.move_note.setStyleSheet("color: #b05a00;")
+        form.addRow("", self.move_note)
         v.addLayout(form)
         layout.addWidget(box)
 
@@ -203,7 +207,7 @@ class SettingsTab(QWidget):
         checks = list(self.type_checks.values()) + list(self.name_checks.values())
         for cb in checks + [self.split_check, self.keep_name_check]:
             cb.stateChanged.connect(self.refresh)
-        for combo in (self.folder_combo, self.year_combo, self.sep_combo, self.fail_combo):
+        for combo in (self.folder_combo, self.year_combo, self.sep_combo, self.fail_combo, self.copy_combo):
             combo.currentIndexChanged.connect(self.refresh)
         for lw in (self.folder_list, self.name_list):
             lw.itemChanged.connect(self.refresh)
@@ -287,6 +291,7 @@ class SettingsTab(QWidget):
             "sep": self.SEPARATORS[self.sep_combo.currentText()],
             "fail_mode": self.fail_combo.currentIndex(),
             "keep_name": self.keep_name_check.isChecked(),
+            "file_mode": self.copy_combo.currentIndex(),      # 0 복사, 1 이동
             "split_special": adv_f and self.split_check.isChecked(),
             "use_sub": False,
             "use_level": False,

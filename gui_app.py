@@ -1,7 +1,5 @@
 import csv
-import filecmp
 import os
-import shutil
 import sys
 import threading
 import time
@@ -10,17 +8,16 @@ from datetime import datetime
 
 import pypdfium2 as pdfium
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap, QPalette, QColor
+from PySide6.QtGui import QColor, QImage, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QProgressBar,
-    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractButton, QApplication, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMenu,
+    QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSplitter,
+    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from extract_info import collect_pdfs, extract_info
-from planner import (FOLDER_ITEMS, FOLDER_ORDERS, NAME_ITEMS, NAME_ORDER, SPECIAL_TYPES,
-                     build_plans, folder_keys)
+from fileops import LOG_HEADER, copy_one, move_one, undo_moves
+from planner import build_plans
 from settings_tab import SettingsTab
 
 COLUMNS = ["파일명", "법원", "사건번호", "사건명", "선고일", "유형",
@@ -68,33 +65,6 @@ def render_page(path, index, scale=2):
     qimg = QImage(img.tobytes(), img.width, img.height, img.width * 3,
                   QImage.Format_RGB888).copy()
     return QPixmap.fromImage(qimg), index, total
-
-
-def copy_one(src, root, folder, name):
-    """원본을 복사한다. 절대 덮어쓰지 않는다. (결과 문구, 대상 경로)를 돌려준다."""
-    dest_dir = os.path.join(root, *folder.split("/"))
-    os.makedirs(dest_dir, exist_ok=True)
-    stem, ext = os.path.splitext(name)
-    n = 1
-    while True:
-        candidate = name if n == 1 else f"{stem} ({n}){ext}"
-        target = os.path.join(dest_dir, candidate)
-        if not os.path.exists(target):
-            break
-        if os.path.getsize(target) == os.path.getsize(src) and \
-                filecmp.cmp(src, target, shallow=False):
-            return "이미 있음(건너뜀)", target
-        n += 1
-    part = target + ".part"
-    try:
-        shutil.copy2(src, part)
-        if os.path.getsize(part) != os.path.getsize(src):
-            raise OSError("복사본 크기가 다릅니다")
-        os.rename(part, target)
-    finally:
-        if os.path.exists(part):
-            os.remove(part)
-    return ("복사 완료" if n == 1 else "복사 완료(번호 붙임)"), target
 
 
 class ControlledWorker(QObject):
@@ -152,10 +122,11 @@ class AnalysisWorker(ControlledWorker):
 class CopyWorker(ControlledWorker):
     progress = Signal(int, int, int, str, str, float)   # 번호, 전체, 표의 줄, 결과, 대상 경로, 걸린 초
 
-    def __init__(self, jobs, root):
+    def __init__(self, jobs, root, move=False):
         super().__init__()
         self.jobs = jobs
         self.root = root
+        self.move = move
         self.log_path = os.path.join(
             root, "정리기록_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
 
@@ -168,17 +139,18 @@ class CopyWorker(ControlledWorker):
             os.makedirs(self.root, exist_ok=True)
             log = open(self.log_path, "w", newline="", encoding="utf-8-sig")
             writer = csv.writer(log)
-            writer.writerow(["원본", "복사된 위치", "결과"])
+            writer.writerow(LOG_HEADER)
             for i, job in enumerate(self.jobs, start=1):
                 if not self.checkpoint():
                     stopped = True
                     break
                 t0 = time.monotonic()
                 try:
-                    result, dest = copy_one(job["src"], self.root, job["folder"], job["name"])
+                    do = move_one if self.move else copy_one
+                    result, dest = do(job["src"], self.root, job["folder"], job["name"])
                 except Exception as e:
                     result, dest = "실패: " + type(e).__name__, ""
-                writer.writerow([job["src"], dest, result])
+                writer.writerow([job["src"], dest, result, "이동" if self.move else "복사"])
                 log.flush()
                 self.progress.emit(i, total, job["row"], result, dest, time.monotonic() - t0)
         except Exception as e:
@@ -290,247 +262,6 @@ class PreviewPanel(QWidget):
         self.next_button.setEnabled(self.index < self.total - 1)
 
 
-class OldSettingsTab(QWidget):
-    """정리 규칙 설정 화면. 바뀔 때마다 changed 신호를 보내 표의 예정 열을 갱신한다."""
-
-    changed = Signal()
-    FOLDER_OPTIONS = ["사건 유형 → 연도", "연도 → 사건 유형", "사건 유형 → 법원 → 연도"]
-    SEPARATORS = {"밑줄 ( _ )": "_", "하이픈 ( - )": "-", "공백": " ", "붙여 쓰기": ""}
-
-    def __init__(self):
-        super().__init__()
-        self._filling = False
-        self._custom_ready = False
-        layout = QVBoxLayout(self)
-
-        note = QLabel("※ 이 설정은 '정리' 탭의 예정 폴더·예정 파일명에 바로 반영되고, "
-                      "[정리 실행]을 누를 때 적용됩니다.")
-        note.setStyleSheet("color: #a05a00;")
-        layout.addWidget(note)
-
-        box = QGroupBox("정리할 사건 유형")
-        outer = QVBoxLayout(box)
-        row = QHBoxLayout()
-        self.type_checks = {}
-        for name in ["민사", "형사", "가사", "행정", "특허", "헌법재판", "감치"]:
-            cb = QCheckBox(name)
-            cb.setChecked(True)
-            self.type_checks[name] = cb
-            row.addWidget(cb)
-        row.addStretch()
-        outer.addLayout(row)
-        row = QHBoxLayout()
-        for name in ["집행·경매", "회생·파산"]:
-            cb = QCheckBox(name)
-            cb.setChecked(True)
-            self.type_checks[name] = cb
-            row.addWidget(cb)
-        row.addWidget(QLabel("← 아래 '따로 분리'를 켰을 때만 적용됩니다 (끄면 민사에 포함)"))
-        row.addStretch()
-        outer.addLayout(row)
-        outer.addWidget(QLabel("(분류표에 없는 사건은 아래 '분류 실패 시' 설정에 따라 처리)"))
-        layout.addWidget(box)
-
-        box = QGroupBox("세분화 (선택 사항 - 쓰지 않으면 그대로 두세요)")
-        col = QVBoxLayout(box)
-        self.split_check = QCheckBox("집행·경매, 회생·파산을 민사에서 따로 분리")
-        self.sub_check = QCheckBox("세부 종류 폴더 추가 (본안·신청·항고 등 / 가사는 소송·비송·신청 등)")
-        self.level_check = QCheckBox("심급 폴더 추가 (1심·항소심·상고심 등)")
-        self.title_check = QCheckBox("사건명 폴더 추가 (맨 마지막 단계, 예: 이혼 / 대여금)")
-        for cb in (self.split_check, self.sub_check, self.level_check, self.title_check):
-            col.addWidget(cb)
-        layout.addWidget(box)
-
-        box = QGroupBox("폴더 정리 기준")
-        form = QFormLayout(box)
-        self.folder_combo = QComboBox()
-        self.folder_combo.addItems(self.FOLDER_OPTIONS)
-        form.addRow("폴더 구조", self.folder_combo)
-        self.year_combo = QComboBox()
-        self.year_combo.addItems(["선고일 기준 (권장)", "사건번호의 연도 기준"])
-        form.addRow("연도 기준", self.year_combo)
-        self.folder_example = QLabel()
-        form.addRow("예시", self.folder_example)
-        layout.addWidget(box)
-
-        box = QGroupBox("파일명 규칙")
-        form = QFormLayout(box)
-        self.keep_name_check = QCheckBox("원래 파일명 그대로 사용 (폴더만 정리)")
-        form.addRow(self.keep_name_check)
-        row = QHBoxLayout()
-        self.name_checks = {}
-        for name in ["연도", "법원", "사건번호", "사건명"]:
-            cb = QCheckBox(name)
-            cb.setChecked(name != "법원")
-            self.name_checks[name] = cb
-            row.addWidget(cb)
-        row.addStretch()
-        form.addRow("포함할 항목", row)
-        self.sep_combo = QComboBox()
-        self.sep_combo.addItems(list(self.SEPARATORS.keys()))
-        form.addRow("항목 구분", self.sep_combo)
-        self.name_example = QLabel()
-        form.addRow("예시", self.name_example)
-        layout.addWidget(box)
-
-        box = QGroupBox("세부 설정 (고급) - 끌어서 순서 정하기")
-        col = QVBoxLayout(box)
-        self.custom_check = QCheckBox(
-            "세부 설정 사용 (켜면 위의 '폴더 구조'·'세분화'·'포함할 항목' 대신 아래 목록이 적용됩니다)")
-        col.addWidget(self.custom_check)
-        row = QHBoxLayout()
-        self.folder_list = self.make_list()
-        self.name_list = self.make_list()
-        left = QVBoxLayout()
-        left.addWidget(QLabel("폴더 단계  (위 = 바깥 폴더, 아래 = 안쪽 폴더)"))
-        left.addWidget(self.folder_list)
-        right = QVBoxLayout()
-        right.addWidget(QLabel("파일명 항목  (위 = 앞, 아래 = 뒤)"))
-        right.addWidget(self.name_list)
-        row.addLayout(left)
-        row.addLayout(right)
-        col.addLayout(row)
-        col.addWidget(QLabel("체크한 항목만 쓰이고, 항목을 끌어서 위아래로 옮기면 순서가 바뀝니다."))
-        layout.addWidget(box)
-
-        box = QGroupBox("예외 처리")
-        form = QFormLayout(box)
-        self.fail_combo = QComboBox()
-        self.fail_combo.addItems(["'검토 필요' 폴더로 보냄 (권장)", "옮기지 않고 목록에만 표시"])
-        form.addRow("분류 실패 시", self.fail_combo)
-        self.copy_combo = QComboBox()
-        self.copy_combo.addItems(["복사 (원본 유지, 권장)"])
-        form.addRow("파일 처리", self.copy_combo)
-        layout.addWidget(box)
-
-        layout.addStretch()
-
-        bottom = QHBoxLayout()
-        bottom.addStretch()
-        exit_button = QPushButton("종료")
-        exit_button.clicked.connect(lambda: self.window().close())
-        bottom.addWidget(exit_button)
-        layout.addLayout(bottom)
-
-        checks = (list(self.type_checks.values()) + list(self.name_checks.values())
-                  + [self.split_check, self.sub_check, self.level_check, self.title_check])
-        for cb in checks + [self.keep_name_check]:
-            cb.stateChanged.connect(self.refresh)
-        for combo in (self.folder_combo, self.year_combo, self.sep_combo, self.fail_combo):
-            combo.currentIndexChanged.connect(self.refresh)
-        self.custom_check.toggled.connect(self.on_custom_toggled)
-        for lw in (self.folder_list, self.name_list):
-            lw.itemChanged.connect(self.refresh)
-            model = lw.model()
-            for signal in (model.rowsMoved, model.rowsInserted, model.rowsRemoved):
-                signal.connect(lambda *_: QTimer.singleShot(0, self.refresh))
-        self.refresh()
-
-    # ----- 끌어서 순서 정하는 목록 -----
-    def make_list(self):
-        lw = QListWidget()
-        lw.setDragDropMode(QListWidget.InternalMove)
-        lw.setDefaultDropAction(Qt.MoveAction)
-        lw.setFixedHeight(190)
-        return lw
-
-    def fill_list(self, lw, items, checked):
-        self._filling = True
-        lw.clear()
-        for key in items:
-            item = QListWidgetItem(key)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if key in checked else Qt.Unchecked)
-            lw.addItem(item)
-        self._filling = False
-
-    def checked_keys(self, lw):
-        keys = []
-        for i in range(lw.count()):
-            item = lw.item(i)
-            if item.checkState() == Qt.Checked:
-                keys.append(item.text())
-        return keys
-
-    def on_custom_toggled(self, on):
-        if on and not self._custom_ready:
-            # 처음 켤 때는 지금의 간단 설정을 목록에 옮겨 담는다
-            order = FOLDER_ORDERS[self.folder_combo.currentIndex()]
-            keys = folder_keys(order, self.sub_check.isChecked(), self.level_check.isChecked(),
-                               self.title_check.isChecked())
-            self.fill_list(self.folder_list, keys + [k for k in FOLDER_ITEMS if k not in keys], set(keys))
-            names = [k for k in NAME_ORDER if self.name_checks[k].isChecked()]
-            self.fill_list(self.name_list, names + [k for k in NAME_ITEMS if k not in names], set(names))
-            self._custom_ready = True
-        self.refresh()
-
-    def get_settings(self):
-        custom = self.custom_check.isChecked()
-        return {
-            "types": {n for n, cb in self.type_checks.items() if cb.isChecked()},
-            "folder_mode": self.folder_combo.currentIndex(),
-            "year_mode": self.year_combo.currentIndex(),
-            "name_parts": [n for n, cb in self.name_checks.items() if cb.isChecked()],
-            "sep": self.SEPARATORS[self.sep_combo.currentText()],
-            "fail_mode": self.fail_combo.currentIndex(),
-            "keep_name": self.keep_name_check.isChecked(),
-            "split_special": self.split_check.isChecked(),
-            "use_sub": self.sub_check.isChecked(),
-            "use_level": self.level_check.isChecked(),
-            "use_title": self.title_check.isChecked(),
-            "custom_folder": self.checked_keys(self.folder_list) if custom else None,
-            "custom_name": self.checked_keys(self.name_list) if custom else None,
-        }
-
-    def refresh(self, *_):
-        if self._filling:
-            return
-        custom = self.custom_check.isChecked()
-        keep = self.keep_name_check.isChecked()
-
-        t, y, c = "가사", "2024", "서울가정법원"
-        fsample = {"유형": t, "세분류": "소송", "심급": "1심", "연도": y, "법원": c, "사건명": "이혼"}
-        if custom:
-            keys = self.checked_keys(self.folder_list)
-        else:
-            order = FOLDER_ORDERS[self.folder_combo.currentIndex()]
-            keys = folder_keys(order, self.sub_check.isChecked(), self.level_check.isChecked(),
-                               self.title_check.isChecked())
-        if keys:
-            path = "/".join(fsample[k] for k in keys) + "/"
-        else:
-            path = "(폴더 없이 바로 저장)"
-        self.folder_example.setText("판결문 정리/" + path + "  (가상 예시)")
-
-        for name in SPECIAL_TYPES:
-            self.type_checks[name].setEnabled(self.split_check.isChecked())
-        # 세부 설정을 켜면 간단 설정은 잠그고, 목록을 활성화한다
-        for widget in (self.folder_combo, self.sub_check, self.level_check, self.title_check):
-            widget.setEnabled(not custom)
-        for cb in self.name_checks.values():
-            cb.setEnabled(not keep and not custom)
-        self.sep_combo.setEnabled(not keep)
-        self.folder_list.setEnabled(custom)
-        self.name_list.setEnabled(custom and not keep)
-
-        if keep:
-            self.name_example.setText("(원래 파일명 그대로)")
-        else:
-            sample = {"연도": y, "법원": c, "사건번호": "2024드단12345", "사건명": "이혼",
-                      "선고일": "2024-05-03", "유형": t, "세분류": "소송", "심급": "1심"}
-            sep = self.SEPARATORS[self.sep_combo.currentText()]
-            if custom:
-                names = self.checked_keys(self.name_list)
-            else:
-                names = [k for k in NAME_ORDER if self.name_checks[k].isChecked()]
-            parts = [sample[k] for k in names]
-            if parts:
-                self.name_example.setText(sep.join(parts) + ".pdf")
-            else:
-                self.name_example.setText("(항목을 하나 이상 선택하세요 - 선택이 없으면 원래 파일명 유지)")
-        self.changed.emit()
-
-
 class MainTab(QWidget):
     def __init__(self, settings_provider):
         super().__init__()
@@ -540,6 +271,7 @@ class MainTab(QWidget):
         self.thread = None
         self.worker = None
         self.mode = None            # None / "analysis" / "copy" (작업 중일 때만)
+        self.copy_move = False      # 마지막 정리가 이동이었는지
         self.last_kind = None       # 마지막으로 시작한 작업 종류
         self.pause_state = "running"   # running / requested / paused
         self.stopping = False
@@ -564,7 +296,7 @@ class MainTab(QWidget):
 
         layout = QVBoxLayout(self)
         hint = QLabel("① [파일 추가] 또는 [폴더 추가]로 PDF를 불러오세요 (끌어다 놓아도 됩니다)  →  "
-                      "② [분석]  →  ③ 표를 확인·수정  →  ④ [정리 실행]으로 복사 (원본은 그대로)")
+                      "② [분석]  →  ③ 표를 확인·수정  →  ④ [정리 실행] (기본은 복사, 원본은 그대로)")
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
 
@@ -576,6 +308,10 @@ class MainTab(QWidget):
         add_row.addWidget(self.add_file_button)
         add_row.addWidget(self.add_folder_button)
         add_row.addStretch()
+        self.undo_button = QPushButton("이동 되돌리기")
+        self.undo_button.setToolTip("'이동'으로 정리한 파일을 정리 기록을 보고 원래 자리로 돌려놓습니다")
+        self.undo_button.clicked.connect(self.undo_clicked)
+        add_row.addWidget(self.undo_button)
         layout.addLayout(add_row)
         self.count_label = QLabel("불러온 PDF: 0개")
         layout.addWidget(self.count_label)
@@ -651,6 +387,7 @@ class MainTab(QWidget):
         self.copy_button.setEnabled(not busy)
         self.add_file_button.setEnabled(not busy)
         self.add_folder_button.setEnabled(not busy)
+        self.undo_button.setEnabled(not busy)
         self.table.verticalHeader().setSectionsMovable(not busy)
         self.pause_button.setEnabled(busy)
         self.stop_button.setEnabled(busy)
@@ -691,7 +428,7 @@ class MainTab(QWidget):
             self.last_done_active = self.active
 
         i, total = self.done_count, self.total_count
-        noun = "분석" if self.mode == "analysis" else "복사"
+        noun = "분석" if self.mode == "analysis" else ("이동" if self.copy_move else "복사")
         if self.stopping:
             text = f"⏹ 중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
             color = "#b00020"
@@ -944,21 +681,26 @@ class MainTab(QWidget):
             return
 
         counts = self.copy_counts
+        verb = "이동" if self.copy_move else "복사"
         done = sum(counts.values())
         remaining = self.total_count - done
-        summary = (f"새로 복사 {counts['복사']}개, 이미 있음(건너뜀) {counts['건너뜀']}개, "
-                   f"실패 {counts['실패']}개")
+        skipped = "이미 있음(원본 유지)" if self.copy_move else "이미 있음(건너뜀)"
+        summary = f"새로 {verb} {counts['복사']}개, {skipped} {counts['건너뜀']}개, 실패 {counts['실패']}개"
+        if counts["원본남음"]:
+            summary += f"\n※ 복사는 됐지만 원본을 지우지 못한 파일 {counts['원본남음']}개 (원본이 그대로 있습니다)"
         if error:
-            self.count_label.setText("복사 중 오류가 났습니다")
-            QMessageBox.critical(self, "정리 실행", "복사를 시작하거나 진행하지 못했습니다.\n" + error)
+            self.count_label.setText(f"{verb} 중 오류가 났습니다")
+            QMessageBox.critical(self, "정리 실행", "정리를 시작하거나 진행하지 못했습니다.\n" + error)
             return
         if stopped:
-            self.count_label.setText(f"복사 중지됨: {summary}, 남은 {remaining}개 (소요 {elapsed})")
-            text = f"중지했습니다.\n{summary}\n복사하지 않은 파일: {remaining}개"
+            self.count_label.setText(f"{verb} 중지됨: " + summary.replace("\n", " ") + f", 남은 {remaining}개 (소요 {elapsed})")
+            text = f"중지했습니다.\n{summary}\n{verb}하지 않은 파일: {remaining}개"
         else:
-            self.count_label.setText(f"정리 완료: {summary} (소요 {elapsed})")
+            self.count_label.setText(f"정리 완료: " + summary.replace("\n", " ") + f" (소요 {elapsed})")
             text = f"정리를 마쳤습니다.\n{summary}\n소요 시간: {elapsed}"
         text += f"\n\n저장 위치: {self.copy_root}\n기록 파일: {os.path.basename(self.copy_log)}"
+        if self.copy_move:
+            text += "\n(실수했다면 [이동 되돌리기]에서 이 기록 파일을 고르면 원래 자리로 돌아갑니다)"
         box = QMessageBox(self)
         box.setWindowTitle("정리 결과")
         box.setText(text)
@@ -1043,7 +785,7 @@ class MainTab(QWidget):
             else:
                 excluded[plan["reason"] or "옮기지 않음"] += 1
         if not jobs:
-            QMessageBox.information(self, "정리 실행", "복사할 파일이 없습니다. 먼저 [분석]을 실행하세요.")
+            QMessageBox.information(self, "정리 실행", "정리할 파일이 없습니다. 먼저 [분석]을 실행하세요.")
             return
 
         base = QFileDialog.getExistingDirectory(self, "정리한 파일을 저장할 위치를 선택하세요")
@@ -1051,12 +793,14 @@ class MainTab(QWidget):
             return
         root = os.path.join(base, "판결문 정리")
 
+        move = self.settings_provider().get("file_mode", 0) == 1
+        verb = "이동" if move else "복사"
         groups = Counter((job["folder"].split("/")[0] or "(저장 위치 바로 아래)") for job in jobs)
-        lines = [f"복사할 파일: {len(jobs)}개"]
+        lines = [f"{verb}할 파일: {len(jobs)}개"]
         lines += [f"    {name}: {n}개" for name, n in groups.most_common()]
         if excluded:
             lines.append("")
-            lines.append("복사하지 않는 파일:")
+            lines.append(f"{verb}하지 않는 파일:")
             lines += [f"    {reason}: {n}개" for reason, n in excluded.most_common()]
         if ocr_count:
             lines.append("")
@@ -1064,13 +808,21 @@ class MainTab(QWidget):
                          "미리보기로 확인하지 않았다면 취소하고 확인하세요.")
         lines.append("")
         lines.append("저장 위치: " + root)
-        lines.append("원본은 그대로 두고 복사만 합니다. 같은 이름이 이미 있으면 덮어쓰지 않고 "
-                     "번호를 붙입니다(내용이 같으면 건너뜁니다).")
+        if move:
+            lines.append("※ 이동: 파일을 정리된 위치로 옮기고 원래 자리에서는 사라집니다.")
+            lines.append("복사본이 원본과 똑같은지 확인한 뒤에만 원본을 지우며, 기록 파일이 저장되어")
+            lines.append("[이동 되돌리기]로 원래 자리로 돌려놓을 수 있습니다.")
+            lines.append("같은 이름이 이미 있으면 덮어쓰지 않고 번호를 붙입니다.")
+        else:
+            lines.append("원본은 그대로 두고 복사만 합니다. 같은 이름이 이미 있으면 덮어쓰지 않고 "
+                         "번호를 붙입니다(내용이 같으면 건너뜁니다).")
         box = QMessageBox(self)
         box.setWindowTitle("정리 실행 확인")
         box.setText("\n".join(lines))
-        start_button = box.addButton("복사 시작", QMessageBox.AcceptRole)
-        box.addButton("취소", QMessageBox.RejectRole)
+        start_button = box.addButton(f"{verb} 시작", QMessageBox.AcceptRole)
+        cancel_button = box.addButton("취소", QMessageBox.RejectRole)
+        if move:
+            box.setDefaultButton(cancel_button)      # 이동은 실수로 엔터를 눌러도 시작되지 않게
         box.exec()
         if box.clickedButton() != start_button:
             return
@@ -1082,9 +834,10 @@ class MainTab(QWidget):
 
         self.copy_counts = Counter()
         self.copy_root = root
+        self.copy_move = move
         self.set_mode("copy")
         self.begin_progress(len(jobs))
-        worker = CopyWorker(jobs, root)
+        worker = CopyWorker(jobs, root, move)
         self.copy_log = worker.log_path
         worker.progress.connect(self.on_copy_progress)
         self.start_thread(worker, "copy")
@@ -1093,7 +846,10 @@ class MainTab(QWidget):
     def on_copy_progress(self, i, total, row, result, dest, seconds):
         item = make_item(result)
         item.setToolTip(dest or result)
-        if result.startswith("복사 완료"):
+        if "원본 삭제 실패" in result:
+            item.setBackground(QColor(255, 230, 180))
+            self.copy_counts["원본남음"] += 1
+        elif result.startswith("복사 완료") or result.startswith("이동 완료"):
             item.setBackground(QColor(200, 235, 200))
             self.copy_counts["복사"] += 1
         elif result.startswith("이미 있음"):
@@ -1109,6 +865,51 @@ class MainTab(QWidget):
         self.done_count = i
         self.progress_bar.setValue(i)
         self.refresh_state()
+
+    # ----- 이동 되돌리기 -----
+    def undo_clicked(self):
+        if self.mode is not None:
+            return
+        start_dir = self.copy_root if self.copy_root and os.path.isdir(self.copy_root) else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "되돌릴 정리 기록 파일을 선택하세요 (정리기록_날짜.csv)", start_dir,
+            "정리 기록 (정리기록_*.csv);;CSV 파일 (*.csv)")
+        if not path:
+            return
+        answer = QMessageBox.question(
+            self, "이동 되돌리기",
+            "이 기록에서 '이동 완료'된 파일을 원래 자리로 돌려놓습니다.\n\n"
+            f"기록: {os.path.basename(path)}\n"
+            "원래 자리에 같은 이름의 파일이 이미 있으면 덮어쓰지 않고 건너뜁니다.\n계속할까요?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        dialog = QProgressDialog("원래 자리로 되돌리는 중...", "중단", 0, 0, self)
+        dialog.setWindowTitle("이동 되돌리기")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.show()
+
+        def progress(i, total, _result):
+            dialog.setMaximum(total)
+            dialog.setValue(i)
+            QApplication.processEvents()
+            return not dialog.wasCanceled()
+
+        try:
+            counts, total = undo_moves(path, progress)
+        except Exception as e:
+            dialog.close()
+            QMessageBox.critical(self, "이동 되돌리기",
+                                 "기록 파일을 읽지 못했습니다.\n" + type(e).__name__ + ": " + str(e))
+            return
+        dialog.close()
+        if total == 0:
+            QMessageBox.information(self, "이동 되돌리기",
+                                    "되돌릴 '이동 완료' 기록이 없습니다.\n(복사로 정리한 기록이거나, 이미 되돌린 기록일 수 있습니다)")
+            return
+        lines = [f"{name}: {n}개" for name, n in counts.items()]
+        QMessageBox.information(self, "이동 되돌리기", f"기록 {total}개를 처리했습니다.\n\n" + "\n".join(lines))
 
     # ----- 종료 -----
     def can_close(self):
