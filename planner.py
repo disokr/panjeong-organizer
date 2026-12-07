@@ -11,6 +11,9 @@ BASE_TYPES = ("민사", "형사", "가사", "행정", "특허", "헌법재판", 
 ALL_TYPES = BASE_TYPES + SPECIAL_TYPES
 FOLDER_ORDERS = [("유형", "연도"), ("연도", "유형"), ("유형", "법원", "연도")]
 NAME_ORDER = ("연도", "법원", "사건번호", "사건명")
+# 세부 설정(끌어서 순서 정하기)에서 고를 수 있는 항목
+FOLDER_ITEMS = ("유형", "세분류", "심급", "법원", "연도", "사건명")
+NAME_ITEMS = ("연도", "법원", "사건번호", "사건명", "선고일", "유형", "세분류", "심급")
 OTHER_REASON = "기타 분류(분류표에 없는 사건)"
 _INVALID = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -29,8 +32,16 @@ def find_year(text):
     return m.group(1) if m else ""
 
 
-def folder_keys(order, use_sub=False, use_level=False):
-    """폴더 단계 목록. 세부 종류·심급은 '유형' 바로 뒤에 끼워 넣는다."""
+def title_folder(text):
+    """사건명을 폴더 이름으로 쓰기 좋게 정리한다. 공백 제거, 끝의 '등' 제거, 30자까지."""
+    t = re.sub(r"\s+", "", clean(text))
+    if len(t) > 1:
+        t = re.sub(r"등$", "", t)
+    return t.strip(" .,·-")[:30].rstrip(" .")
+
+
+def folder_keys(order, use_sub=False, use_level=False, use_title=False):
+    """폴더 단계 목록. 세부 종류·심급은 '유형' 바로 뒤에, 사건명은 맨 마지막에 넣는다."""
     keys = []
     for key in order:
         keys.append(key)
@@ -39,6 +50,8 @@ def folder_keys(order, use_sub=False, use_level=False):
                 keys.append("세분류")
             if use_level:
                 keys.append("심급")
+    if use_title:
+        keys.append("사건명")
     return keys
 
 
@@ -84,9 +97,13 @@ def plan_one(row, s, original_name):
         return _result("skip", "(옮기지 않음: 유형 미선택)", "", folder_type + " 유형이 선택되지 않음")
 
     values = {"유형": folder_type, "세분류": clean(sub), "심급": clean(level),
-              "연도": year, "법원": court}
-    keys = folder_keys(FOLDER_ORDERS[s["folder_mode"]],
-                       s.get("use_sub", False), s.get("use_level", False))
+              "연도": year, "법원": court, "사건명": title_folder(row.get("사건명"))}
+    if s.get("custom_folder") is not None:       # 세부 설정: 끌어서 정한 순서
+        keys = list(s["custom_folder"])
+    else:
+        keys = folder_keys(FOLDER_ORDERS[s["folder_mode"]],
+                           s.get("use_sub", False), s.get("use_level", False),
+                           s.get("use_title", False))
     folder_parts = []
     for key in keys:
         value = values[key]
@@ -100,13 +117,21 @@ def plan_one(row, s, original_name):
     if s.get("keep_name"):
         return _result("move", folder, original_name, "원래 파일명 유지")
 
-    name_values = {"연도": year, "법원": court, "사건번호": number, "사건명": title}
+    name_values = {"연도": year, "법원": court, "사건번호": number, "사건명": title,
+                   "선고일": clean(row.get("선고일")), "유형": folder_type,
+                   "세분류": clean(sub), "심급": clean(level)}
+    if s.get("custom_name") is not None:         # 세부 설정: 끌어서 정한 순서
+        order = list(s["custom_name"])
+    else:
+        order = [k for k in NAME_ORDER if k in s["name_parts"]]
     pieces = []
-    for key in NAME_ORDER:
-        if key in s["name_parts"]:
-            if not name_values[key]:
-                return _fail(s, original_name, "파일명에 넣을 " + key + " 항목이 비어 있음")
-            pieces.append(name_values[key])
+    for key in order:
+        value = name_values[key]
+        if key in ("세분류", "심급") and value in ("", "-"):
+            continue
+        if not value:
+            return _fail(s, original_name, "파일명에 넣을 " + key + " 항목이 비어 있음")
+        pieces.append(value)
     if not pieces:
         return _result("move", folder, original_name, "파일명 항목이 선택되지 않아 원래 이름 유지")
     stem = clean(s["sep"].join(pieces), 120)
