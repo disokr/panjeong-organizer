@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+*.pdf
+*.exe
+dist/
+build/
+test_data/
+output/
+판결문*/
