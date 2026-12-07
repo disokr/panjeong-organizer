@@ -2,10 +2,16 @@
 import os
 import re
 
+from case_codes import classify_detail
+
 REVIEW_FOLDER = "검토 필요"
-ALL_TYPES = ("민사", "형사", "가사", "행정")
+# 집행·경매, 회생·파산은 '따로 분리'를 켜지 않으면 민사 폴더에 포함된다
+SPECIAL_TYPES = ("집행·경매", "회생·파산")
+BASE_TYPES = ("민사", "형사", "가사", "행정", "특허", "헌법재판", "감치")
+ALL_TYPES = BASE_TYPES + SPECIAL_TYPES
 FOLDER_ORDERS = [("유형", "연도"), ("연도", "유형"), ("유형", "법원", "연도")]
 NAME_ORDER = ("연도", "법원", "사건번호", "사건명")
+OTHER_REASON = "기타 분류(분류표에 없는 사건)"
 _INVALID = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -21,6 +27,19 @@ def clean(text, max_len=None):
 def find_year(text):
     m = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", text or "")
     return m.group(1) if m else ""
+
+
+def folder_keys(order, use_sub=False, use_level=False):
+    """폴더 단계 목록. 세부 종류·심급은 '유형' 바로 뒤에 끼워 넣는다."""
+    keys = []
+    for key in order:
+        keys.append(key)
+        if key == "유형":
+            if use_sub:
+                keys.append("세분류")
+            if use_level:
+                keys.append("심급")
+    return keys
 
 
 def _result(action, folder="", name="", reason=""):
@@ -50,19 +69,36 @@ def plan_one(row, s, original_name):
     if status.startswith("검토"):
         return _fail(s, original_name, "분석 결과가 불확실함(검토 필요 상태)")
     if type_ not in ALL_TYPES:
-        return _fail(s, original_name, "사건 유형을 알 수 없음")
+        return _fail(s, original_name, OTHER_REASON)
     if not year:
         return _fail(s, original_name, "연도를 알 수 없음")
-    if type_ not in s["types"]:
-        return _result("skip", "(옮기지 않음: 유형 미선택)", "", type_ + " 유형이 선택되지 않음")
 
-    values = {"유형": type_, "연도": year, "법원": court}
+    detail = classify_detail(row.get("사건번호")) or {}
+    sub = detail.get("세분류") or ""
+    level = detail.get("심급") or ""
+    folder_type = type_
+    if type_ in SPECIAL_TYPES and not s.get("split_special"):
+        folder_type = "민사"            # 민사 폴더에 포함
+        sub = (type_ + " - " + sub) if sub else type_
+    if folder_type not in s["types"]:
+        return _result("skip", "(옮기지 않음: 유형 미선택)", "", folder_type + " 유형이 선택되지 않음")
+
+    values = {"유형": folder_type, "세분류": clean(sub), "심급": clean(level),
+              "연도": year, "법원": court}
+    keys = folder_keys(FOLDER_ORDERS[s["folder_mode"]],
+                       s.get("use_sub", False), s.get("use_level", False))
     folder_parts = []
-    for key in FOLDER_ORDERS[s["folder_mode"]]:
-        if not values[key]:
+    for key in keys:
+        value = values[key]
+        if key in ("세분류", "심급") and value in ("", "-"):
+            continue                      # 해당 없는 단계는 건너뜀
+        if not value:
             return _fail(s, original_name, key + " 항목이 비어 있음")
-        folder_parts.append(values[key])
+        folder_parts.append(value)
     folder = "/".join(folder_parts)
+
+    if s.get("keep_name"):
+        return _result("move", folder, original_name, "원래 파일명 유지")
 
     name_values = {"연도": year, "법원": court, "사건번호": number, "사건명": title}
     pieces = []

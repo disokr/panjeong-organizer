@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from extract_info import collect_pdfs, extract_info
-from planner import build_plans
+from planner import FOLDER_ORDERS, SPECIAL_TYPES, build_plans, folder_keys
 
 COLUMNS = ["파일명", "법원", "사건번호", "사건명", "선고일", "유형",
            "예정 폴더", "예정 파일명", "상태", "복사결과"]
@@ -305,15 +305,35 @@ class SettingsTab(QWidget):
         layout.addWidget(note)
 
         box = QGroupBox("정리할 사건 유형")
-        row = QHBoxLayout(box)
+        outer = QVBoxLayout(box)
+        row = QHBoxLayout()
         self.type_checks = {}
-        for name in ["민사", "형사", "가사", "행정"]:
+        for name in ["민사", "형사", "가사", "행정", "특허", "헌법재판", "감치"]:
             cb = QCheckBox(name)
             cb.setChecked(True)
             self.type_checks[name] = cb
             row.addWidget(cb)
-        row.addWidget(QLabel("(분류하지 못한 파일은 아래 '분류 실패 시' 설정에 따라 처리)"))
         row.addStretch()
+        outer.addLayout(row)
+        row = QHBoxLayout()
+        for name in ["집행·경매", "회생·파산"]:
+            cb = QCheckBox(name)
+            cb.setChecked(True)
+            self.type_checks[name] = cb
+            row.addWidget(cb)
+        row.addWidget(QLabel("← 아래 '따로 분리'를 켰을 때만 적용됩니다 (끄면 민사에 포함)"))
+        row.addStretch()
+        outer.addLayout(row)
+        outer.addWidget(QLabel("(분류표에 없는 사건은 아래 '분류 실패 시' 설정에 따라 처리)"))
+        layout.addWidget(box)
+
+        box = QGroupBox("세분화 (선택 사항 - 쓰지 않으면 그대로 두세요)")
+        col = QVBoxLayout(box)
+        self.split_check = QCheckBox("집행·경매, 회생·파산을 민사에서 따로 분리")
+        self.sub_check = QCheckBox("세부 종류 폴더 추가 (본안·신청·항고 등 / 가사는 소송·비송·신청 등)")
+        self.level_check = QCheckBox("심급 폴더 추가 (1심·항소심·상고심 등)")
+        for cb in (self.split_check, self.sub_check, self.level_check):
+            col.addWidget(cb)
         layout.addWidget(box)
 
         box = QGroupBox("폴더 정리 기준")
@@ -367,7 +387,8 @@ class SettingsTab(QWidget):
         bottom.addWidget(exit_button)
         layout.addLayout(bottom)
 
-        checks = list(self.type_checks.values()) + list(self.name_checks.values())
+        checks = (list(self.type_checks.values()) + list(self.name_checks.values())
+                  + [self.split_check, self.sub_check, self.level_check])
         for cb in checks + [self.keep_name_check]:
             cb.stateChanged.connect(self.refresh)
         for combo in (self.folder_combo, self.year_combo, self.sep_combo, self.fail_combo):
@@ -383,18 +404,20 @@ class SettingsTab(QWidget):
             "sep": self.SEPARATORS[self.sep_combo.currentText()],
             "fail_mode": self.fail_combo.currentIndex(),
             "keep_name": self.keep_name_check.isChecked(),
+            "split_special": self.split_check.isChecked(),
+            "use_sub": self.sub_check.isChecked(),
+            "use_level": self.level_check.isChecked(),
         }
 
     def refresh(self, *_):
-        t, y, c = "민사", "2024", "서울중앙지방법원"
-        option = self.folder_combo.currentText()
-        if option == self.FOLDER_OPTIONS[0]:
-            path = f"{t}/{y}/"
-        elif option == self.FOLDER_OPTIONS[1]:
-            path = f"{y}/{t}/"
-        else:
-            path = f"{t}/{c}/{y}/"
+        t, y, c = "가사", "2024", "서울가정법원"
+        fsample = {"유형": t, "세분류": "소송", "심급": "1심", "연도": y, "법원": c}
+        order = FOLDER_ORDERS[self.folder_combo.currentIndex()]
+        keys = folder_keys(order, self.sub_check.isChecked(), self.level_check.isChecked())
+        path = "/".join(fsample[k] for k in keys) + "/"
         self.folder_example.setText("판결문 정리/" + path + "  (가상 예시)")
+        for name in SPECIAL_TYPES:
+            self.type_checks[name].setEnabled(self.split_check.isChecked())
 
         keep = self.keep_name_check.isChecked()
         for cb in self.name_checks.values():
@@ -467,7 +490,11 @@ class MainTab(QWidget):
         splitter = QSplitter(Qt.Horizontal)
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
-        self.table.verticalHeader().setVisible(True)   # 왼쪽 자동 순번
+        vheader = self.table.verticalHeader()
+        vheader.setVisible(True)                 # 왼쪽 순번
+        vheader.setSectionsMovable(True)         # 순번 칸을 끌어서 줄 순서 바꾸기
+        vheader.setToolTip("순번을 끌어서 분석 순서를 바꿀 수 있습니다 (작업 중에는 불가)")
+        vheader.sectionMoved.connect(lambda *_: self.renumber())
         self.table.setEditTriggers(EDIT_TRIGGERS)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setWordWrap(False)
@@ -528,8 +555,10 @@ class MainTab(QWidget):
         self.pause_state = "running"
         self.stopping = False
         self.analyze_button.setEnabled(not busy)
+        self.copy_button.setEnabled(not busy)
         self.add_file_button.setEnabled(not busy)
         self.add_folder_button.setEnabled(not busy)
+        self.table.verticalHeader().setSectionsMovable(not busy)
         self.pause_button.setEnabled(busy)
         self.stop_button.setEnabled(busy)
         self.pause_button.setText("일시중지")
@@ -551,7 +580,9 @@ class MainTab(QWidget):
             eta = max(0.0, avg * remaining - partial)
             text += " · 남은 시간 약 " + fmt_duration(eta) + " (예상)"
         else:
-            text += " · 남은 시간 계산 중..."
+            need = 3 if self.mode == "analysis" else 2
+            left = max(1, need - self.done_count)
+            text += f" · 남은 시간: {left}개 처리 후 표시됩니다"
         return text
 
     def refresh_state(self):
@@ -604,6 +635,13 @@ class MainTab(QWidget):
         self.clock.start()
 
     # ----- 열 너비 -----
+    def renumber(self):
+        """줄을 끌어 옮긴 뒤에도 순번이 위에서부터 1, 2, 3...으로 보이게 한다."""
+        vheader = self.table.verticalHeader()
+        count = self.table.rowCount()
+        self.table.setVerticalHeaderLabels(
+            [str(vheader.visualIndex(r) + 1) for r in range(count)])
+
     def fit_columns(self):
         for col in range(len(COLUMNS) - 1):
             self.table.resizeColumnToContents(col)
@@ -687,6 +725,7 @@ class MainTab(QWidget):
                 self.table.setItem(row, RESULT_COL, make_item(""))
         self._loading = False
         self.count_label.setText(f"불러온 PDF: {len(self.files)}개")
+        self.renumber()
         self.refresh_plan()
 
     # ----- 목록에서 제거 (원본 파일은 건드리지 않음) -----
@@ -710,6 +749,7 @@ class MainTab(QWidget):
         self._loading = False
         self.preview.set_message("표에서 파일을 선택하면 미리보기가 보입니다")
         self.count_label.setText(f"불러온 PDF: {len(self.files)}개")
+        self.renumber()
         self.refresh_plan()
 
     # ----- 미리보기 -----
@@ -846,8 +886,9 @@ class MainTab(QWidget):
                                     "[파일 추가] 또는 [폴더 추가] 버튼을 누르거나,\n"
                                     "PDF 파일을 이 창에 끌어다 놓아 주세요.")
             return
-        pending = [p for row, p in enumerate(self.files)
-                   if self.cell(row, STATUS_COL) == "대기"]
+        vheader = self.table.verticalHeader()
+        order = sorted(range(len(self.files)), key=lambda r: vheader.visualIndex(r))
+        pending = [self.files[r] for r in order if self.cell(r, STATUS_COL) == "대기"]
         if not pending:
             QMessageBox.information(self, "분석할 파일 없음",
                                     "새로 분석할 파일이 없습니다.\n\n"

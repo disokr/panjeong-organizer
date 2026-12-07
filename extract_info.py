@@ -8,6 +8,8 @@ from datetime import datetime
 
 import pypdfium2 as pdfium
 
+from case_codes import case_code, classify, classify_detail
+
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 
 _ocr_engine = None
@@ -91,24 +93,13 @@ REGIONS = ["서울중앙", "서울동부", "서울남부", "서울북부", "서�
            "전주", "창원", "제주"]
 COURT_RE = re.compile(
     "(?:(?:" + "|".join(REGIONS) + ")(?:지방법원|가정법원|고등법원|행정법원|회생법원)"
-    "(?:[가-힣]{2,4}지원)?|특허법원|대법원)"
+    "(?:[가-힣]{2,4}지원)?|특허법원|대법원|헌법재판소)"
 )
 
 
 def find_court(text):
     m = COURT_RE.search(squash(text))
     return m.group(0) if m else None
-
-
-def court_context(text):
-    """진단용: '법원'이라는 글자 주변을 보여 준다(이 PC의 CSV에만 저장)."""
-    s = squash(text)
-    out = []
-    for m in re.finditer("법원", s):
-        out.append(s[max(0, m.start() - 8): m.end() + 2])
-        if len(out) >= 3:
-            break
-    return " | ".join(out)
 
 
 # ---------- 사건번호·사건명 ----------
@@ -180,33 +171,6 @@ def doc_kind(text):
     return best[1] if best else None
 
 
-# ---------- 사건 유형 ----------
-CIVIL = {"가합", "가단", "가소", "나", "다", "머", "차", "카", "라", "마"}
-CRIMINAL = {"고합", "고단", "고정", "고약", "노", "도", "초", "감고", "감노"}
-FAMILY = {"드단", "드합", "느단", "느합", "르", "므", "즈"}
-ADMIN = {"구합", "구단", "누", "두"}
-
-
-def case_code(number):
-    if not number:
-        return ""
-    m = re.search(r"\d{4}([가-힣]{1,4})", number)
-    return m.group(1) if m else ""
-
-
-def classify(case_number):
-    code = case_code(case_number)
-    if code in CIVIL:
-        return "민사"
-    if code in CRIMINAL:
-        return "형사"
-    if code in FAMILY:
-        return "가사"
-    if code in ADMIN:
-        return "행정"
-    return None
-
-
 def merge_fields(info, text, first_page):
     """text에서 아직 못 찾은 항목만 채운다."""
     if not info.get("법원"):
@@ -267,7 +231,6 @@ def extract_info(pdf_path):
 
     first = get_page(0)
     info["서류"] = doc_kind(first)
-    info["법원주변"] = court_context(first)
     merge_fields(info, first, True)
 
     page_no = 1
@@ -276,8 +239,19 @@ def extract_info(pdf_path):
         page_no += 1
     info["읽은페이지"] = page_no
     info["유형"] = classify(info.get("사건번호"))
+    detail = classify_detail(info.get("사건번호")) or {}
+    info["세분류"] = detail.get("세분류")
+    info["심급"] = detail.get("심급")
 
-    notes = [m + " 없음" for m in missing_fields(info)] + sanity_problems(info)
+    notes = []
+    for m in missing_fields(info):
+        if m == "유형":
+            if info.get("사건번호"):
+                notes.append("기타 분류(분류표에 없는 사건)")
+            # 사건번호가 없어서 유형도 없는 경우는 '사건번호 없음'으로 충분하다
+        else:
+            notes.append(m + " 없음")
+    notes += sanity_problems(info)
     kind = info.get("서류")
     if kind is None:
         notes.append("서류종류 불명")
@@ -343,7 +317,7 @@ def main():
 
     detail_path = os.path.join(out_dir, f"분석결과_{stamp}.csv")
     fields = ["파일", "방식", "페이지수", "읽은페이지", "글자수", "법원", "사건번호", "사건명",
-              "추가사건", "사건수", "선고일", "연도", "유형", "서류", "상태", "법원주변"]
+              "추가사건", "사건수", "선고일", "연도", "유형", "세분류", "심급", "서류", "상태"]
     with open(detail_path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore", restval="")
         writer.writeheader()
