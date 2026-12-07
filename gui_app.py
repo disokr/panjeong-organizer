@@ -1,26 +1,35 @@
+import csv
+import filecmp
 import os
+import shutil
 import sys
+import threading
+import time
 from collections import Counter
+from datetime import datetime
 
 import pypdfium2 as pdfium
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QMenu, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
+    QAbstractButton, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from extract_info import collect_pdfs, extract_info
 from planner import build_plans
 
-COLUMNS = ["파일명", "법원", "사건번호", "사건명", "선고일", "유형", "예정 폴더", "예정 파일명", "상태"]
-COLUMN_WIDTHS = [160, 130, 110, 160, 90, 50, 130, 240]   # 마지막(상태) 열은 남는 공간을 채움
+COLUMNS = ["파일명", "법원", "사건번호", "사건명", "선고일", "유형",
+           "예정 폴더", "예정 파일명", "상태", "복사결과"]
+COLUMN_WIDTHS = [160, 130, 110, 160, 90, 50, 130, 240, 150]   # 마지막(복사결과) 열은 남는 공간을 채움
 EDITABLE = {1, 2, 3, 4, 5}
 PLAN_FOLDER_COL = 6
 PLAN_NAME_COL = 7
 STATUS_COL = 8
+RESULT_COL = 9
+EDIT_TRIGGERS = QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed
 
 
 def make_item(text, editable=False):
@@ -29,6 +38,18 @@ def make_item(text, editable=False):
     if not editable:
         item.setFlags(item.flags() & ~Qt.ItemIsEditable)
     return item
+
+
+def fmt_duration(sec):
+    """초를 '3분 05초' 같은 글자로 바꾼다."""
+    sec = int(round(sec))
+    if sec < 60:
+        return f"{sec}초"
+    minutes, seconds = divmod(sec, 60)
+    if minutes < 60:
+        return f"{minutes}분 {seconds:02d}초"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}시간 {minutes:02d}분"
 
 
 def render_page(path, index, scale=2):
@@ -47,29 +68,123 @@ def render_page(path, index, scale=2):
     return QPixmap.fromImage(qimg), index, total
 
 
-class Worker(QObject):
-    progress = Signal(int, int, dict)
-    finished = Signal()
+def copy_one(src, root, folder, name):
+    """원본을 복사한다. 절대 덮어쓰지 않는다. (결과 문구, 대상 경로)를 돌려준다."""
+    dest_dir = os.path.join(root, *folder.split("/"))
+    os.makedirs(dest_dir, exist_ok=True)
+    stem, ext = os.path.splitext(name)
+    n = 1
+    while True:
+        candidate = name if n == 1 else f"{stem} ({n}){ext}"
+        target = os.path.join(dest_dir, candidate)
+        if not os.path.exists(target):
+            break
+        if os.path.getsize(target) == os.path.getsize(src) and \
+                filecmp.cmp(src, target, shallow=False):
+            return "이미 있음(건너뜀)", target
+        n += 1
+    part = target + ".part"
+    try:
+        shutil.copy2(src, part)
+        if os.path.getsize(part) != os.path.getsize(src):
+            raise OSError("복사본 크기가 다릅니다")
+        os.rename(part, target)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+    return ("복사 완료" if n == 1 else "복사 완료(번호 붙임)"), target
+
+
+class ControlledWorker(QObject):
+    """일시중지·중지를 지원하는 작업자. 파일 하나를 시작하기 전에만 멈춘다."""
+    paused_now = Signal()
+    finished = Signal(bool, str)   # 중지되었는지, 오류 메시지
+
+    def __init__(self):
+        super().__init__()
+        self._run = threading.Event()
+        self._run.set()
+        self._stop = False
+
+    def pause(self):
+        self._run.clear()
+
+    def resume(self):
+        self._run.set()
+
+    def stop(self):
+        self._stop = True
+        self._run.set()
+
+    def checkpoint(self):
+        """계속해도 되면 True, 중지가 요청되었으면 False."""
+        if not self._run.is_set():
+            self.paused_now.emit()
+            self._run.wait()
+        return not self._stop
+
+
+class AnalysisWorker(ControlledWorker):
+    progress = Signal(int, int, dict, float)   # 번호, 전체, 결과, 걸린 초
 
     def __init__(self, files):
         super().__init__()
         self.files = files
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
 
     def work(self):
         total = len(self.files)
+        stopped = False
         for i, path in enumerate(self.files, start=1):
-            if self._stop:
+            if not self.checkpoint():
+                stopped = True
                 break
+            t0 = time.monotonic()
             try:
                 info = extract_info(path)
             except Exception as e:
                 info = {"파일": path, "상태": "오류: " + type(e).__name__}
-            self.progress.emit(i, total, info)
-        self.finished.emit()
+            self.progress.emit(i, total, info, time.monotonic() - t0)
+        self.finished.emit(stopped, "")
+
+
+class CopyWorker(ControlledWorker):
+    progress = Signal(int, int, int, str, str, float)   # 번호, 전체, 표의 줄, 결과, 대상 경로, 걸린 초
+
+    def __init__(self, jobs, root):
+        super().__init__()
+        self.jobs = jobs
+        self.root = root
+        self.log_path = os.path.join(
+            root, "정리기록_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
+
+    def work(self):
+        total = len(self.jobs)
+        stopped = False
+        error = ""
+        log = None
+        try:
+            os.makedirs(self.root, exist_ok=True)
+            log = open(self.log_path, "w", newline="", encoding="utf-8-sig")
+            writer = csv.writer(log)
+            writer.writerow(["원본", "복사된 위치", "결과"])
+            for i, job in enumerate(self.jobs, start=1):
+                if not self.checkpoint():
+                    stopped = True
+                    break
+                t0 = time.monotonic()
+                try:
+                    result, dest = copy_one(job["src"], self.root, job["folder"], job["name"])
+                except Exception as e:
+                    result, dest = "실패: " + type(e).__name__, ""
+                writer.writerow([job["src"], dest, result])
+                log.flush()
+                self.progress.emit(i, total, job["row"], result, dest, time.monotonic() - t0)
+        except Exception as e:
+            error = type(e).__name__ + ": " + str(e)
+        finally:
+            if log:
+                log.close()
+        self.finished.emit(stopped, error)
 
 
 class ImageView(QScrollArea):
@@ -184,8 +299,8 @@ class SettingsTab(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
 
-        note = QLabel("※ 이 설정은 '정리' 탭의 예정 폴더·예정 파일명에 바로 반영됩니다. "
-                      "실제 파일 복사는 아직 연결되지 않았습니다.")
+        note = QLabel("※ 이 설정은 '정리' 탭의 예정 폴더·예정 파일명에 바로 반영되고, "
+                      "[정리 실행]을 누를 때 적용됩니다.")
         note.setStyleSheet("color: #a05a00;")
         layout.addWidget(note)
 
@@ -215,6 +330,8 @@ class SettingsTab(QWidget):
 
         box = QGroupBox("파일명 규칙")
         form = QFormLayout(box)
+        self.keep_name_check = QCheckBox("원래 파일명 그대로 사용 (폴더만 정리)")
+        form.addRow(self.keep_name_check)
         row = QHBoxLayout()
         self.name_checks = {}
         for name in ["연도", "법원", "사건번호", "사건명"]:
@@ -243,7 +360,15 @@ class SettingsTab(QWidget):
 
         layout.addStretch()
 
-        for cb in list(self.type_checks.values()) + list(self.name_checks.values()):
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        exit_button = QPushButton("종료")
+        exit_button.clicked.connect(lambda: self.window().close())
+        bottom.addWidget(exit_button)
+        layout.addLayout(bottom)
+
+        checks = list(self.type_checks.values()) + list(self.name_checks.values())
+        for cb in checks + [self.keep_name_check]:
             cb.stateChanged.connect(self.refresh)
         for combo in (self.folder_combo, self.year_combo, self.sep_combo, self.fail_combo):
             combo.currentIndexChanged.connect(self.refresh)
@@ -257,6 +382,7 @@ class SettingsTab(QWidget):
             "name_parts": [n for n, cb in self.name_checks.items() if cb.isChecked()],
             "sep": self.SEPARATORS[self.sep_combo.currentText()],
             "fail_mode": self.fail_combo.currentIndex(),
+            "keep_name": self.keep_name_check.isChecked(),
         }
 
     def refresh(self, *_):
@@ -270,14 +396,22 @@ class SettingsTab(QWidget):
             path = f"{t}/{c}/{y}/"
         self.folder_example.setText("판결문 정리/" + path + "  (가상 예시)")
 
-        sample = {"연도": y, "법원": c, "사건번호": "2024가합12345", "사건명": "대여금"}
-        sep = self.SEPARATORS[self.sep_combo.currentText()]
-        parts = [sample[k] for k in ["연도", "법원", "사건번호", "사건명"]
-                 if self.name_checks[k].isChecked()]
-        if parts:
-            self.name_example.setText(sep.join(parts) + ".pdf")
+        keep = self.keep_name_check.isChecked()
+        for cb in self.name_checks.values():
+            cb.setEnabled(not keep)
+        self.sep_combo.setEnabled(not keep)
+
+        if keep:
+            self.name_example.setText("(원래 파일명 그대로)")
         else:
-            self.name_example.setText("(항목을 하나 이상 선택하세요 - 선택이 없으면 원래 파일명 유지)")
+            sample = {"연도": y, "법원": c, "사건번호": "2024가합12345", "사건명": "대여금"}
+            sep = self.SEPARATORS[self.sep_combo.currentText()]
+            parts = [sample[k] for k in ["연도", "법원", "사건번호", "사건명"]
+                     if self.name_checks[k].isChecked()]
+            if parts:
+                self.name_example.setText(sep.join(parts) + ".pdf")
+            else:
+                self.name_example.setText("(항목을 하나 이상 선택하세요 - 선택이 없으면 원래 파일명 유지)")
         self.changed.emit()
 
 
@@ -286,17 +420,35 @@ class MainTab(QWidget):
         super().__init__()
         self.settings_provider = settings_provider
         self.files = []
+        self.plans = []
         self.thread = None
         self.worker = None
+        self.mode = None            # None / "analysis" / "copy" (작업 중일 때만)
+        self.last_kind = None       # 마지막으로 시작한 작업 종류
+        self.pause_state = "running"   # running / requested / paused
+        self.stopping = False
+        self.durations = []         # 파일별로 걸린 시간(초)
+        self.done_count = 0
+        self.total_count = 0
+        self.copy_counts = Counter()
+        self.copy_root = ""
+        self.copy_log = ""
         self._loading = False
         self.edit_stats = Counter()
+        self.active = 0.0              # 일시중지 시간을 뺀 실제 작업 시간(초)
+        self.last_tick = time.monotonic()
+        self.last_done_active = 0.0
+        self.seen_done = 0
+        self.clock = QTimer(self)
+        self.clock.setInterval(250)
+        self.clock.timeout.connect(self.refresh_state)
 
         # 이 탭 어디에 끌어다 놓아도 파일이 추가된다
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
         hint = QLabel("PDF 파일이나 폴더를 이 화면 어디에든 끌어다 놓으세요  |  "
-                      "예정 폴더·파일명은 '설정' 탭의 선택을 따릅니다 (아직 복사하지 않습니다)")
+                      "[분석] 후 표를 확인·수정하고 [정리 실행]으로 복사합니다 (원본은 그대로)")
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
         self.count_label = QLabel("불러온 PDF: 0개")
@@ -306,7 +458,7 @@ class MainTab(QWidget):
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.verticalHeader().setVisible(True)   # 왼쪽 자동 순번
-        self.table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
+        self.table.setEditTriggers(EDIT_TRIGGERS)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.ElideRight)
@@ -319,6 +471,10 @@ class MainTab(QWidget):
         self.table.itemChanged.connect(self.on_item_changed)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.on_context_menu)
+        corner = self.table.findChild(QAbstractButton)   # 표 왼쪽 위 모서리 버튼
+        if corner is not None:
+            corner.setToolTip("클릭하면 열 너비를 내용에 맞게 조절합니다")
+            corner.clicked.connect(self.fit_columns)
         splitter.addWidget(self.table)
 
         self.preview = PreviewPanel()
@@ -329,17 +485,119 @@ class MainTab(QWidget):
         self.edit_label = QLabel("수정 통계(값은 저장하지 않음): 없음")
         layout.addWidget(self.edit_label)
 
+        self.state_label = QLabel("")
+        layout.addWidget(self.state_label)
+
         self.progress_bar = QProgressBar()
+        self.progress_bar.setFormat("")
         layout.addWidget(self.progress_bar)
 
         buttons = QHBoxLayout()
-        self.run_button = QPushButton("실행")
-        self.run_button.clicked.connect(self.run)
+        self.analyze_button = QPushButton("분석")
+        self.pause_button = QPushButton("일시중지")
+        self.stop_button = QPushButton("중지")
+        self.copy_button = QPushButton("정리 실행")
         self.exit_button = QPushButton("종료")
+        self.analyze_button.clicked.connect(self.start_analysis)
+        self.pause_button.clicked.connect(self.on_pause_clicked)
+        self.stop_button.clicked.connect(self.on_stop_clicked)
+        self.copy_button.clicked.connect(self.start_copy)
         self.exit_button.clicked.connect(lambda: self.window().close())
-        buttons.addWidget(self.run_button, 1)
-        buttons.addWidget(self.exit_button)
+        buttons.addWidget(self.analyze_button, 2)
+        buttons.addWidget(self.pause_button, 1)
+        buttons.addWidget(self.stop_button, 1)
+        buttons.addWidget(self.copy_button, 2)
+        buttons.addWidget(self.exit_button, 1)
         layout.addLayout(buttons)
+        self.set_mode(None)
+
+    # ----- 작업 상태에 따라 버튼·표 잠그기 -----
+    def set_mode(self, mode):
+        busy = mode is not None
+        self.mode = mode
+        self.pause_state = "running"
+        self.stopping = False
+        self.analyze_button.setEnabled(not busy)
+        self.copy_button.setEnabled(not busy)
+        self.pause_button.setEnabled(busy)
+        self.stop_button.setEnabled(busy)
+        self.pause_button.setText("일시중지")
+        self.progress_bar.setStyleSheet("")
+        if not busy:
+            self.state_label.setText("")
+            self.clock.stop()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers if busy else EDIT_TRIGGERS)
+
+    # ----- 진행 상태 표시 -----
+    def time_text(self):
+        d = self.durations
+        text = " · 경과 " + fmt_duration(self.active)
+        samples = (d[1:] if self.mode == "analysis" else d)[-20:]   # 분석은 첫 파일(OCR 준비) 제외
+        if len(samples) >= 2:
+            avg = sum(samples) / len(samples)
+            remaining = self.total_count - self.done_count
+            partial = min(self.active - self.last_done_active, avg)   # 지금 파일에 이미 쓴 시간
+            eta = max(0.0, avg * remaining - partial)
+            text += " · 남은 시간 약 " + fmt_duration(eta) + " (예상)"
+        else:
+            text += " · 남은 시간 계산 중..."
+        return text
+
+    def refresh_state(self):
+        if self.mode is None:
+            return
+        # 실제 작업 시간 누적 (일시중지 중에는 더하지 않는다)
+        now = time.monotonic()
+        if self.pause_state != "paused":
+            self.active += now - self.last_tick
+        self.last_tick = now
+        if self.done_count != self.seen_done:
+            self.seen_done = self.done_count
+            self.last_done_active = self.active
+
+        i, total = self.done_count, self.total_count
+        noun = "분석" if self.mode == "analysis" else "복사"
+        if self.stopping:
+            text = f"⏹ 중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
+            color = "#b00020"
+        elif self.pause_state == "requested":
+            text = (f"⏳ 일시중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
+                    + self.time_text())
+            color = "#c06000"
+        elif self.pause_state == "paused":
+            text = (f"⏸ 일시중지됨 - {i}/{total} {noun} 완료, 남은 {total - i}개"
+                    + self.time_text() + "  ([재개]를 누르면 이어서 진행합니다)")
+            color = "#c06000"
+        elif i == 0 and self.mode == "analysis":
+            text = ("▶ 분석 시작 중... (처음 한 번은 OCR 준비로 20~30초 걸립니다)"
+                    " · 경과 " + fmt_duration(self.active))
+            color = "#1a6b1a"
+        else:
+            text = f"▶ {noun} 중 {i}/{total}" + self.time_text()
+            color = "#1a6b1a"
+        self.state_label.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 14px;")
+        self.state_label.setText(text)
+
+    def begin_progress(self, total):
+        self.durations = []
+        self.done_count = 0
+        self.total_count = total
+        self.active = 0.0
+        self.last_tick = time.monotonic()
+        self.last_done_active = 0.0
+        self.seen_done = 0
+        self.progress_bar.setMaximum(total)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%v / %m  (%p%)")
+        self.count_label.setText(f"불러온 PDF: {len(self.files)}개")
+        self.clock.start()
+
+    # ----- 열 너비 -----
+    def fit_columns(self):
+        for col in range(len(COLUMNS) - 1):
+            self.table.resizeColumnToContents(col)
+            self.table.setColumnWidth(col, max(50, min(self.table.columnWidth(col), 320)))
+        self.table.clearSelection()
 
     # ----- 끌어다 놓기 (탭 전체) -----
     def dragEnterEvent(self, event):
@@ -362,6 +620,7 @@ class MainTab(QWidget):
     def refresh_plan(self):
         count = self.table.rowCount()
         if count == 0:
+            self.plans = []
             return
         keys = ["법원", "사건번호", "사건명", "선고일", "유형"]
         rows = []
@@ -370,10 +629,10 @@ class MainTab(QWidget):
             data["상태"] = self.cell(r, STATUS_COL)
             rows.append(data)
         names = [os.path.basename(p) for p in self.files]
-        plans = build_plans(rows, names, self.settings_provider())
+        self.plans = build_plans(rows, names, self.settings_provider())
         was_loading = self._loading
         self._loading = True
-        for r, plan in enumerate(plans):
+        for r, plan in enumerate(self.plans):
             for col, text in ((PLAN_FOLDER_COL, plan["folder"]), (PLAN_NAME_COL, plan["name"])):
                 item = self.table.item(r, col)
                 if item is None:
@@ -387,7 +646,7 @@ class MainTab(QWidget):
 
     # ----- 파일 불러오기 -----
     def add_paths(self, paths):
-        if self.thread is not None:
+        if self.mode is not None:
             return
         self._loading = True
         for pdf in collect_pdfs(paths):
@@ -401,13 +660,14 @@ class MainTab(QWidget):
                 self.table.setItem(row, PLAN_FOLDER_COL, make_item(""))
                 self.table.setItem(row, PLAN_NAME_COL, make_item(""))
                 self.table.setItem(row, STATUS_COL, make_item("대기"))
+                self.table.setItem(row, RESULT_COL, make_item(""))
         self._loading = False
         self.count_label.setText(f"불러온 PDF: {len(self.files)}개")
         self.refresh_plan()
 
     # ----- 목록에서 제거 (원본 파일은 건드리지 않음) -----
     def on_context_menu(self, pos):
-        if self.thread is not None:
+        if self.mode is not None:
             return
         rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
         if not rows:
@@ -432,7 +692,7 @@ class MainTab(QWidget):
     def on_row_selected(self, row, col, prev_row, prev_col):
         if self._loading or row < 0 or row >= len(self.files):
             return
-        if self.thread is not None:
+        if self.mode == "analysis":
             self.preview.set_message("분석이 끝난 뒤 미리보기가 가능합니다")
             return
         self.preview.show_file(self.files[row])
@@ -457,31 +717,121 @@ class MainTab(QWidget):
         self.edit_label.setText("수정 통계(값은 저장하지 않음): " + text)
         self.refresh_plan()
 
-    # ----- 분석 (새로 불러온 '대기' 파일만) -----
-    def run(self):
-        pending = [p for row, p in enumerate(self.files)
-                   if self.table.item(row, STATUS_COL).text() == "대기"]
-        if not self.files:
-            self.count_label.setText("먼저 PDF를 불러오세요.")
-            return
-        if not pending:
-            self.count_label.setText("새로 분석할 파일이 없습니다 (이미 분석한 파일은 다시 분석하지 않습니다)")
-            return
-        self.run_button.setEnabled(False)
-        self.progress_bar.setMaximum(len(pending))
-        self.progress_bar.setValue(0)
-        self.count_label.setText("분석 중... (처음 한 번은 OCR 준비로 20~30초 걸립니다)")
+    # ----- 작업 공통 -----
+    def start_thread(self, worker, kind):
+        self.last_kind = kind
         self.thread = QThread()
-        self.worker = Worker(pending)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.work)
-        self.worker.progress.connect(self.on_progress)
-        self.worker.finished.connect(self.on_finished)
-        self.worker.finished.connect(self.thread.quit)
+        self.worker = worker
+        worker.moveToThread(self.thread)
+        self.thread.started.connect(worker.work)
+        worker.paused_now.connect(self.on_paused_now)
+        worker.finished.connect(lambda *_: self.thread.quit())
+        worker.finished.connect(self.on_worker_finished)
         self.thread.finished.connect(self.cleanup)
         self.thread.start()
 
-    def on_progress(self, i, total, info):
+    def on_pause_clicked(self):
+        if self.worker is None or self.stopping:
+            return
+        if self.pause_state == "running":
+            # 눌렀다고 바로 멈추는 것이 아니므로, 실제로 멈출 때까지 버튼을 잠근다
+            self.pause_state = "requested"
+            self.worker.pause()
+            self.pause_button.setText("일시중지 중...")
+            self.pause_button.setEnabled(False)
+        elif self.pause_state == "paused":
+            self.pause_state = "running"
+            self.worker.resume()
+            self.pause_button.setText("일시중지")
+            self.progress_bar.setStyleSheet("")
+        self.refresh_state()
+
+    def on_paused_now(self):
+        if self.pause_state == "requested" and not self.stopping:
+            self.pause_state = "paused"
+            self.pause_button.setText("재개")
+            self.pause_button.setEnabled(True)
+            self.progress_bar.setStyleSheet("QProgressBar::chunk { background-color: #e08a00; }")
+            self.refresh_state()
+
+    def on_stop_clicked(self):
+        if self.worker is None:
+            return
+        self.stopping = True
+        self.stop_button.setEnabled(False)
+        self.pause_button.setEnabled(False)
+        self.worker.stop()
+        self.refresh_state()
+
+    def cleanup(self):
+        self.thread.deleteLater()
+        self.worker.deleteLater()
+        self.thread = None
+        self.worker = None
+        self.set_mode(None)
+
+    def on_worker_finished(self, stopped, error):
+        self.refresh_state()   # 마지막 시간까지 반영
+        elapsed = fmt_duration(self.active)
+        if self.last_kind == "analysis":
+            waiting = sum(1 for r in range(self.table.rowCount())
+                          if self.cell(r, STATUS_COL) == "대기")
+            if stopped:
+                self.count_label.setText(
+                    f"분석 중지됨 ({self.done_count}개 분석, 소요 {elapsed}): 남은 {waiting}개는 "
+                    "'대기' 상태입니다. [분석]을 누르면 이어서 분석합니다")
+            else:
+                self.count_label.setText(
+                    f"분석 완료: 전체 {len(self.files)}개, 소요 {elapsed} "
+                    "(노랑=OCR 확인, 빨강=검토 필요, 초록=사용자확인)")
+            return
+
+        counts = self.copy_counts
+        done = sum(counts.values())
+        remaining = self.total_count - done
+        summary = (f"새로 복사 {counts['복사']}개, 이미 있음(건너뜀) {counts['건너뜀']}개, "
+                   f"실패 {counts['실패']}개")
+        if error:
+            self.count_label.setText("복사 중 오류가 났습니다")
+            QMessageBox.critical(self, "정리 실행", "복사를 시작하거나 진행하지 못했습니다.\n" + error)
+            return
+        if stopped:
+            self.count_label.setText(f"복사 중지됨: {summary}, 남은 {remaining}개 (소요 {elapsed})")
+            text = f"중지했습니다.\n{summary}\n복사하지 않은 파일: {remaining}개"
+        else:
+            self.count_label.setText(f"정리 완료: {summary} (소요 {elapsed})")
+            text = f"정리를 마쳤습니다.\n{summary}\n소요 시간: {elapsed}"
+        text += f"\n\n저장 위치: {self.copy_root}\n기록 파일: {os.path.basename(self.copy_log)}"
+        box = QMessageBox(self)
+        box.setWindowTitle("정리 결과")
+        box.setText(text)
+        open_button = box.addButton("폴더 열기", QMessageBox.AcceptRole)
+        box.addButton("닫기", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == open_button and hasattr(os, "startfile") \
+                and os.path.isdir(self.copy_root):
+            os.startfile(self.copy_root)
+
+    # ----- 분석 (새로 불러온 '대기' 파일만) -----
+    def start_analysis(self):
+        if self.mode is not None:
+            return
+        if not self.files:
+            self.count_label.setText("먼저 PDF를 불러오세요.")
+            return
+        pending = [p for row, p in enumerate(self.files)
+                   if self.cell(row, STATUS_COL) == "대기"]
+        if not pending:
+            self.count_label.setText("새로 분석할 파일이 없습니다 (이미 분석한 파일은 다시 분석하지 않습니다)")
+            return
+        self.set_mode("analysis")
+        self.begin_progress(len(pending))
+        worker = AnalysisWorker(pending)
+        worker.progress.connect(self.on_progress)
+        self.start_thread(worker, "analysis")
+        self.refresh_state()
+
+    def on_progress(self, i, total, info, seconds):
         path = info.get("파일")
         if path not in self.files:
             return
@@ -499,32 +849,114 @@ class MainTab(QWidget):
             self.paint_row(row, QColor(255, 245, 200))
         self._loading = False
         self.refresh_plan()
+        self.durations.append(seconds)
+        self.done_count = i
         self.progress_bar.setValue(i)
-        self.count_label.setText(f"분석 중... {i}/{total}")
+        self.refresh_state()
 
-    def on_finished(self):
-        self.count_label.setText(
-            f"분석 완료: 전체 {len(self.files)}개 (노랑=OCR 확인, 빨강=검토 필요, 초록=사용자확인)")
+    # ----- 정리 실행 (복사) -----
+    def start_copy(self):
+        if self.mode is not None:
+            return
+        if not self.files:
+            self.count_label.setText("먼저 PDF를 불러오고 분석하세요.")
+            return
+        self.refresh_plan()
+        jobs = []
+        excluded = Counter()
+        ocr_count = 0
+        for row, plan in enumerate(self.plans):
+            if plan["action"] in ("move", "review") and plan["name"]:
+                jobs.append({"row": row, "src": self.files[row],
+                             "folder": plan["folder"], "name": plan["name"]})
+                if self.cell(row, STATUS_COL).startswith("OCR"):
+                    ocr_count += 1
+            elif plan["action"] == "none":
+                excluded["아직 분석하지 않음(대기)"] += 1
+            else:
+                excluded[plan["reason"] or "옮기지 않음"] += 1
+        if not jobs:
+            QMessageBox.information(self, "정리 실행", "복사할 파일이 없습니다. 먼저 [분석]을 실행하세요.")
+            return
 
-    def cleanup(self):
-        self.thread.deleteLater()
-        self.worker.deleteLater()
-        self.thread = None
-        self.worker = None
-        self.run_button.setEnabled(True)
+        base = QFileDialog.getExistingDirectory(self, "정리한 파일을 저장할 위치를 선택하세요")
+        if not base:
+            return
+        root = os.path.join(base, "판결문 정리")
+
+        groups = Counter(job["folder"].split("/")[0] for job in jobs)
+        lines = [f"복사할 파일: {len(jobs)}개"]
+        lines += [f"    {name}: {n}개" for name, n in groups.most_common()]
+        if excluded:
+            lines.append("")
+            lines.append("복사하지 않는 파일:")
+            lines += [f"    {reason}: {n}개" for reason, n in excluded.most_common()]
+        if ocr_count:
+            lines.append("")
+            lines.append(f"※ OCR로 읽은 {ocr_count}개가 포함되어 있습니다. "
+                         "미리보기로 확인하지 않았다면 취소하고 확인하세요.")
+        lines.append("")
+        lines.append("저장 위치: " + root)
+        lines.append("원본은 그대로 두고 복사만 합니다. 같은 이름이 이미 있으면 덮어쓰지 않고 "
+                     "번호를 붙입니다(내용이 같으면 건너뜁니다).")
+        box = QMessageBox(self)
+        box.setWindowTitle("정리 실행 확인")
+        box.setText("\n".join(lines))
+        start_button = box.addButton("복사 시작", QMessageBox.AcceptRole)
+        box.addButton("취소", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() != start_button:
+            return
+
+        self._loading = True
+        for r in range(self.table.rowCount()):
+            self.table.setItem(r, RESULT_COL, make_item(""))
+        self._loading = False
+
+        self.copy_counts = Counter()
+        self.copy_root = root
+        self.set_mode("copy")
+        self.begin_progress(len(jobs))
+        worker = CopyWorker(jobs, root)
+        self.copy_log = worker.log_path
+        worker.progress.connect(self.on_copy_progress)
+        self.start_thread(worker, "copy")
+        self.refresh_state()
+
+    def on_copy_progress(self, i, total, row, result, dest, seconds):
+        item = make_item(result)
+        item.setToolTip(dest or result)
+        if result.startswith("복사 완료"):
+            item.setBackground(QColor(200, 235, 200))
+            self.copy_counts["복사"] += 1
+        elif result.startswith("이미 있음"):
+            item.setBackground(QColor(225, 232, 245))
+            self.copy_counts["건너뜀"] += 1
+        else:
+            item.setBackground(QColor(255, 200, 200))
+            self.copy_counts["실패"] += 1
+        self._loading = True
+        self.table.setItem(row, RESULT_COL, item)
+        self._loading = False
+        self.durations.append(seconds)
+        self.done_count = i
+        self.progress_bar.setValue(i)
+        self.refresh_state()
 
     # ----- 종료 -----
     def can_close(self):
-        if self.thread is not None:
+        if self.mode is not None:
             answer = QMessageBox.question(
-                self, "종료", "분석이 진행 중입니다. 중단하고 종료할까요?\n"
-                "(현재 파일 처리가 끝날 때까지 몇 초 걸릴 수 있습니다)",
+                self, "종료", "작업이 진행 중입니다. 중단하고 종료할까요?\n"
+                "(지금 처리 중인 파일이 끝날 때까지 몇 초 걸릴 수 있습니다)",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return False
-            self.worker.stop()
-            self.thread.quit()
-            self.thread.wait(60000)
+            if self.worker is not None:
+                self.worker.stop()
+            if self.thread is not None:
+                self.thread.quit()
+                self.thread.wait(60000)
             return True
         if self.edit_stats:
             answer = QMessageBox.question(
