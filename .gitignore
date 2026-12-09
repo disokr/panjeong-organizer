@@ -17,3 +17,7 @@ output/
 *.log
 models/
 *.zip
+# Claude 작업 안내(내 PC 전용, 공개하지 않음)
+CLAUDE.md
+# README 화면 캡처(가상 문서로 만든 것)만 예외로 올린다
+!docs/*.png

@@ -1,5 +1,5 @@
 """설정 탭 화면. gui_app.py에서 가져다 쓴다. (이 파일만 바꾸면 설정 화면이 바뀐다)"""
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QListWidget,
@@ -20,6 +20,20 @@ EXAMPLE_STYLE = ("background-color: #eef6ee; border: 1px solid #cfe3cf; border-r
                  " padding: 3px 8px; color: #1d4d2b;")
 
 
+class NoWheelComboBox(QComboBox):
+    """마우스 휠로 값이 바뀌지 않는 콤보박스(휠은 바깥 스크롤로 넘어간다)."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class NoWheelTabBar(QTabBar):
+    """마우스 휠로 탭이 바뀌지 않는 탭 막대."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class TabArea(QWidget):
     """기본/고급 탭. 보이는 쪽 내용의 크기만큼만 자리를 차지한다."""
     changed = Signal()
@@ -30,7 +44,7 @@ class TabArea(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        self.bar = QTabBar()
+        self.bar = NoWheelTabBar()
         self.bar.addTab("기본 (간단)")
         self.bar.addTab("고급 (직접 구성)")
         self.bar.setTabTextColor(1, QColor("#b05a00"))        # 고급 탭 글자는 주황색
@@ -99,7 +113,7 @@ class SettingsTab(QWidget):
         # 기본 탭
         self.folder_basic_panel = QWidget()
         form = QFormLayout(self.folder_basic_panel)
-        self.folder_combo = QComboBox()
+        self.folder_combo = NoWheelComboBox()
         self.folder_combo.addItems(self.FOLDER_OPTIONS)
         form.addRow("폴더 구조", self.folder_combo)
         # 고급 탭
@@ -133,7 +147,7 @@ class SettingsTab(QWidget):
         v.addWidget(self.folder_tabs)
 
         form = QFormLayout()
-        self.year_combo = QComboBox()
+        self.year_combo = NoWheelComboBox()
         self.year_combo.addItems(["선고일 기준 (권장)", "사건번호의 연도 기준"])
         form.addRow("연도 기준", self.year_combo)
         self.folder_example = QLabel()
@@ -170,7 +184,7 @@ class SettingsTab(QWidget):
         v.addWidget(self.name_tabs)
 
         form = QFormLayout()
-        self.sep_combo = QComboBox()
+        self.sep_combo = NoWheelComboBox()
         self.sep_combo.addItems(list(self.SEPARATORS.keys()))
         form.addRow("항목 구분", self.sep_combo)
         self.name_example = QLabel()
@@ -182,10 +196,10 @@ class SettingsTab(QWidget):
         # ===== 예외 처리 =====
         box, v = self.section("예외 처리")
         form = QFormLayout()
-        self.fail_combo = QComboBox()
+        self.fail_combo = NoWheelComboBox()
         self.fail_combo.addItems(["'검토 필요' 폴더로 보냄 (권장)", "옮기지 않고 목록에만 표시"])
         form.addRow("분류 실패 시", self.fail_combo)
-        self.copy_combo = QComboBox()
+        self.copy_combo = NoWheelComboBox()
         self.copy_combo.addItems(["복사 (원본 유지, 권장)", "이동 (원본이 정리된 위치로 옮겨짐)"])
         form.addRow("파일 처리", self.copy_combo)
         self.move_note = QLabel("※ 이동하면 원래 자리에서 파일이 사라집니다. 정리 후 기록 파일이 만들어지며, "
@@ -327,7 +341,8 @@ class SettingsTab(QWidget):
             self.name_example.setText("(원래 파일명 그대로)")
         else:
             sample = {"연도": y, "법원": c, "사건번호": "2024드단12345", "사건명": "이혼",
-                      "선고일": "2024-05-03", "유형": t, "세분류": "소송", "심급": "1심"}
+                      "선고일": "2024-05-03", "유형": t, "세분류": "소송", "심급": "1심",
+                      "원고측": "홍길동", "피고측": "김철수 외 1명"}
             sep = self.SEPARATORS[self.sep_combo.currentText()]
             if adv_n:
                 names = self.checked_keys(self.name_list)

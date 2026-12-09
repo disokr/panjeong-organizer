@@ -13,7 +13,7 @@ FOLDER_ORDERS = [("유형", "연도"), ("연도", "유형"), ("유형", "법원"
 NAME_ORDER = ("연도", "법원", "사건번호", "사건명")
 # 세부 설정(끌어서 순서 정하기)에서 고를 수 있는 항목
 FOLDER_ITEMS = ("유형", "세분류", "심급", "법원", "연도", "사건명")
-NAME_ITEMS = ("연도", "법원", "사건번호", "사건명", "선고일", "유형", "세분류", "심급")
+NAME_ITEMS = ("연도", "법원", "사건번호", "사건명", "선고일", "유형", "세분류", "심급", "원고측", "피고측")
 OTHER_REASON = "기타 분류(분류표에 없는 사건)"
 _INVALID = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -119,7 +119,8 @@ def plan_one(row, s, original_name):
 
     name_values = {"연도": year, "법원": court, "사건번호": number, "사건명": title,
                    "선고일": clean(row.get("선고일")), "유형": folder_type,
-                   "세분류": clean(sub), "심급": clean(level)}
+                   "세분류": clean(sub), "심급": clean(level),
+                   "원고측": clean(row.get("원고측"), 40), "피고측": clean(row.get("피고측"), 40)}
     if s.get("custom_name") is not None:         # 세부 설정: 끌어서 정한 순서
         order = list(s["custom_name"])
     else:

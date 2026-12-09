@@ -1,5 +1,7 @@
 import csv
+from html import escape
 import os
+import re
 import sys
 import threading
 import time
@@ -8,26 +10,51 @@ from datetime import datetime
 
 import pypdfium2 as pdfium
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPalette, QPixmap
+from PySide6.QtGui import QColor, QFont, QImage, QPalette, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMenu,
+    QAbstractButton, QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QMenu,
     QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSplitter,
     QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from extract_info import collect_pdfs, extract_info
+from case_codes import classify
+from extract_info import PDFIUM_LOCK, collect_pdfs, extract_info
 from fileops import LOG_HEADER, copy_one, move_one, undo_moves
 from planner import build_plans
-from settings_tab import SettingsTab
+from settings_tab import NoWheelTabBar, SettingsTab
+from version import __version__
 
-COLUMNS = ["파일명", "법원", "사건번호", "사건명", "선고일", "유형",
-           "예정 폴더", "예정 파일명", "상태", "복사결과"]
-COLUMN_WIDTHS = [160, 130, 110, 160, 90, 50, 130, 240, 150]   # 마지막(복사결과) 열은 남는 공간을 채움
-EDITABLE = {1, 2, 3, 4, 5}
-PLAN_FOLDER_COL = 6
-PLAN_NAME_COL = 7
-STATUS_COL = 8
-RESULT_COL = 9
+# 분석으로 채우고 사용자가 고칠 수 있는 칸. 표에서는 '파일명' 바로 뒤에 이 순서로 놓인다.
+INFO_KEYS = ["법원", "사건번호", "사건명", "선고일", "유형", "원고측", "피고측"]
+COLUMNS = ["파일명"] + INFO_KEYS + ["예정 폴더", "예정 파일명", "상태", "복사결과"]
+COLUMN_WIDTHS = [160, 130, 110, 160, 90, 50, 110, 110, 130, 240, 150]   # 마지막(복사결과) 열은 남는 공간을 채움
+EDITABLE = set(range(1, 1 + len(INFO_KEYS)))
+CASE_COL = 1 + INFO_KEYS.index("사건번호")
+DATE_COL = 1 + INFO_KEYS.index("선고일")
+TYPE_COL = 1 + INFO_KEYS.index("유형")
+COURT_COL_CHARS = 8     # 법원 칸 기본 너비: 한글 몇 자
+CELL_PADDING = 14       # 칸 안쪽 좌우 여백(픽셀)
+PLAN_FOLDER_COL = 1 + len(INFO_KEYS)
+PLAN_NAME_COL = PLAN_FOLDER_COL + 1
+STATUS_COL = PLAN_FOLDER_COL + 2
+RESULT_COL = PLAN_FOLDER_COL + 3
+
+
+def normalize_date(text):
+    """손으로 적은 선고일을 '2026-04-02' 모양으로 바꾼다. 실제로 없는 날짜면 None(그대로 둠).
+    '20260402'처럼 숫자 8개만 적어도 되고, '2026.4.2', '2026 4 2', '2026년 4월 2일'도 된다."""
+    text = text.strip()
+    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})", text)
+    if not m:
+        m = re.fullmatch(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*", text)
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
 EDIT_TRIGGERS = QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed
 
 
@@ -48,20 +75,21 @@ def fmt_duration(sec):
     if minutes < 60:
         return f"{minutes}분 {seconds:02d}초"
     hours, minutes = divmod(minutes, 60)
-    return f"{hours}시간 {minutes:02d}분"
+    return f"{hours}시간 {minutes:02d}분 {seconds:02d}초"
 
 
 def render_page(path, index, scale=2):
     """PDF의 index번째 페이지(0부터)를 그림으로 만든다. 메모리에서만 쓰고 저장하지 않는다."""
-    pdf = pdfium.PdfDocument(path)
-    try:
-        total = len(pdf)
-        index = max(0, min(index, total - 1))
-        page = pdf[index]
-        img = page.render(scale=scale).to_pil().convert("RGB")
-        page.close()
-    finally:
-        pdf.close()
+    with PDFIUM_LOCK:                      # 분석 중에도 안전하게 미리보기
+        pdf = pdfium.PdfDocument(path)
+        try:
+            total = len(pdf)
+            index = max(0, min(index, total - 1))
+            page = pdf[index]
+            img = page.render(scale=scale).to_pil().convert("RGB")
+            page.close()
+        finally:
+            pdf.close()
     qimg = QImage(img.tobytes(), img.width, img.height, img.width * 3,
                   QImage.Format_RGB888).copy()
     return QPixmap.fromImage(qimg), index, total
@@ -161,26 +189,126 @@ class CopyWorker(ControlledWorker):
         self.finished.emit(stopped, error)
 
 
+UI_FONT = "Malgun Gothic"     # 맑은 고딕 (윈도우 기본 한글 글꼴)
+UI_FONT_SIZE = 10
+
+ACTION_PANEL_STYLE = """
+QFrame#actionPanel { background: #ffffff; border: 1px solid #dddddd; border-radius: 8px; }
+QFrame#actionPanel QLabel { border: none; background: transparent; }
+QPushButton#primary {
+    background: #2f6fb3; color: #ffffff; border: 1px solid #2a64a2; border-radius: 6px;
+    padding: 6px 14px; font-weight: 600;
+}
+QPushButton#primary:hover { background: #3a7cc2; }
+QPushButton#primary:pressed { background: #265d97; }
+QPushButton#primary:disabled { background: #b9cde3; border-color: #b9cde3; color: #f2f6fa; }
+QPushButton#secondary, QPushButton#danger {
+    background: #ffffff; color: #333333; border: 1px solid #c8c8c8; border-radius: 6px;
+    padding: 6px 14px;
+}
+QPushButton#danger { color: #b3261e; }
+QPushButton#secondary:hover, QPushButton#danger:hover { background: #f4f4f4; }
+QPushButton#secondary:pressed, QPushButton#danger:pressed { background: #e9e9e9; }
+QPushButton#secondary:disabled, QPushButton#danger:disabled {
+    color: #b0b0b0; border-color: #e0e0e0; background: #fafafa;
+}
+"""
+_PROGRESS_BASE = ("QProgressBar { background: #eceff3; border: none; border-radius: 4px; }"
+                  " QProgressBar::chunk { border-radius: 4px; background: %s; }")
+PROGRESS_STYLE = _PROGRESS_BASE % "#2f6fb3"
+PROGRESS_PAUSED_STYLE = _PROGRESS_BASE % "#e0a000"
+
+
+PREVIEW_HINT = ("미리보기", "왼쪽 표에서 파일을 고르면 이곳에 표시됩니다")
+PREVIEW_BG = "#f7f8fa"
+NAV_BUTTON_STYLE = """
+QPushButton {
+    background: #ffffff; color: #333333; border: 1px solid #c8c8c8; border-radius: 6px;
+    padding: 4px 12px;
+}
+QPushButton:hover { background: #f4f4f4; }
+QPushButton:pressed { background: #e9e9e9; }
+QPushButton:disabled { color: #b8b8b8; border-color: #e2e2e2; background: #fafafa; }
+"""
+
+
+class StatusLabel(QLabel):
+    """표 위의 상태 줄. 평소엔 보통 글씨, 작업이 끝나거나 멈추면 흰 카드로 눈에 띄게 보여 준다.
+    글자는 차분한 회색으로 두고, 왼쪽의 얇은 색 띠와 개수 배지에만 색을 쓴다."""
+
+    PLAIN = "padding: 4px 2px; color: #444444;"
+    ACCENTS = {   # 종류: 왼쪽 띠 색
+        "done": "#3a9a52",
+        "stopped": "#d99a00",
+        "error": "#d0473c",
+    }
+    BADGES = {  # 개수 배지: (배경, 글자색) — 표의 줄 색과 맞춘다
+        "ok": ("#e6f4e9", "#256b35"),
+        "ocr": ("#fff3c4", "#6b5200"),
+        "review": ("#fde0de", "#8a1f17"),
+    }
+
+    def __init__(self, text=""):
+        super().__init__()
+        self.setWordWrap(True)
+        self.setText(text)
+
+    def setText(self, text):
+        """보통 안내(예: '불러온 PDF: 3개')는 예전처럼 평범하게 보여 준다."""
+        self.setTextFormat(Qt.PlainText)
+        self.setStyleSheet(self.PLAIN)
+        super().setText(text)
+
+    def show_box(self, kind, title, detail="", badges=()):
+        accent = self.ACCENTS[kind]
+        parts = [f"<span style='font-size:11pt; font-weight:600; color:#222222;'>{escape(title)}</span>"]
+        for name, count, style in badges:
+            b_bg, b_fg = self.BADGES[style]
+            parts.append(f"&nbsp;&nbsp;&nbsp;<span style='background-color:{b_bg}; color:{b_fg};'>"
+                         f"&nbsp;{escape(name)} <b>{count}</b>&nbsp;</span>")
+        html = "".join(parts)
+        if detail:
+            html += f"<br><span style='color:#666666;'>{escape(detail)}</span>"
+        self.setTextFormat(Qt.RichText)
+        self.setStyleSheet("background-color: #ffffff; border: 1px solid #dddddd;"
+                           f" border-left: 4px solid {accent}; border-radius: 4px; padding: 8px 12px;")
+        super().setText(html)
+
+
 class ImageView(QScrollArea):
-    """이미지를 보여 주는 영역. Ctrl+휠로 확대/축소."""
+    """이미지를 보여 주는 영역. 휠로 스크롤, 끝에서 한 번 더 굴리면 페이지 넘김. Ctrl+휠로 확대/축소."""
+
+    page_turn = Signal(int)          # +1: 다음 페이지, -1: 이전 페이지
+    PAGE_TURN_COOLDOWN = 0.4         # 초. 한 번 굴림에 여러 장 넘어가지 않게
 
     def __init__(self):
         super().__init__()
         self.label = QLabel()
         self.label.setAlignment(Qt.AlignCenter)
+        self.label.setStyleSheet("background: transparent;")
         self.setWidget(self.label)
         self.setWidgetResizable(False)
+        self.setStyleSheet(f"QScrollArea {{ background: {PREVIEW_BG}; border: 1px solid #dddddd;"
+                           " border-radius: 6px; }")
+        self.viewport().setStyleSheet(f"background: {PREVIEW_BG};")
         self.base = None
         self.zoom = 1.0
-        self.set_message("표에서 파일을 선택하면 미리보기가 보입니다")
+        self.last_turn = 0.0
+        self.set_message(*PREVIEW_HINT)
 
-    def set_message(self, text):
+    def set_message(self, title, detail=""):
+        """미리보기 대신 안내를 영역 정가운데에 보여 준다(굵은 제목 + 작은 회색 설명)."""
         self.base = None
         self.label.setPixmap(QPixmap())
-        self.label.setText(text)
-        self.label.adjustSize()
+        self.setWidgetResizable(True)            # 글자 칸이 영역 전체를 채워야 가운데 정렬이 된다
+        html = f"<div style='font-size:13pt; font-weight:600; color:#555555;'>{escape(title)}</div>"
+        if detail:
+            html += f"<div style='font-size:10pt; color:#8a8a8a; margin-top:6px;'>{escape(detail)}</div>"
+        self.label.setTextFormat(Qt.RichText)
+        self.label.setText(html)
 
     def set_pixmap(self, pm):
+        self.setWidgetResizable(False)           # 그림은 실제 크기로(확대·축소, 스크롤)
         self.base = pm
         view_w = max(self.viewport().width() - 20, 200)
         self.zoom = min(1.0, view_w / pm.width())
@@ -202,8 +330,28 @@ class ImageView(QScrollArea):
             self.zoom = max(0.1, min(2.0, self.zoom * factor))
             self.apply_zoom()
             event.accept()
-        else:
-            super().wheelEvent(event)
+            return
+        delta = event.angleDelta().y()
+        bar = self.verticalScrollBar()
+        # 굴리기 전에 이미 끝에 닿아 있었을 때만 페이지를 넘긴다
+        at_bottom = bar.value() >= bar.maximum()
+        at_top = bar.value() <= bar.minimum()
+        step = 1 if delta < 0 and at_bottom else -1 if delta > 0 and at_top else 0
+        if self.base is not None and step:
+            now = time.monotonic()
+            if now - self.last_turn >= self.PAGE_TURN_COOLDOWN:
+                self.page_turn.emit(step)
+            # 연속으로 굴리는 동안에는 쿨다운을 계속 연장해서 여러 장이 넘어가지 않게
+            self.last_turn = now
+            event.accept()
+            return
+        super().wheelEvent(event)
+        if bar.value() >= bar.maximum() or bar.value() <= bar.minimum():
+            self.last_turn = time.monotonic()   # 끝에 막 닿은 직후 바로 넘어가지 않게
+
+    def scroll_to(self, top):
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.minimum() if top else bar.maximum())
 
 
 class PreviewPanel(QWidget):
@@ -222,6 +370,11 @@ class PreviewPanel(QWidget):
         self.next_button = QPushButton("다음 ▶")
         self.page_label = QLabel("")
         self.page_label.setAlignment(Qt.AlignCenter)
+        self.page_label.setStyleSheet("color: #555555;")
+        for button in (self.prev_button, self.next_button):
+            button.setStyleSheet(NAV_BUTTON_STYLE)
+            button.setMinimumHeight(28)
+            button.setCursor(Qt.PointingHandCursor)
         self.prev_button.clicked.connect(lambda: self.go(-1))
         self.next_button.clicked.connect(lambda: self.go(1))
         nav.addWidget(self.prev_button)
@@ -229,32 +382,44 @@ class PreviewPanel(QWidget):
         nav.addWidget(self.next_button)
         layout.addLayout(nav)
         self.view = ImageView()
+        self.view.page_turn.connect(self.wheel_turn)
         layout.addWidget(self.view, 1)
-        self.set_message("표에서 파일을 선택하면 미리보기가 보입니다")
+        self.set_message(*PREVIEW_HINT)
 
-    def set_message(self, text):
+    def set_message(self, title, detail=""):
         self.path = None
         self.total = 0
         self.page_label.setText("")
         self.prev_button.setEnabled(False)
         self.next_button.setEnabled(False)
-        self.view.set_message(text)
+        self.view.set_message(title, detail)
 
     def show_file(self, path):
         self.path = path
         self.index = 0
         self.show_page()
+        self.view.scroll_to(top=True)
 
     def go(self, step):
         if self.path:
             self.index += step
             self.show_page()
+            self.view.scroll_to(top=True)
+
+    def wheel_turn(self, step):
+        """휠로 페이지 넘김. 다음 장은 맨 위부터, 이전 장은 맨 아래부터 보여 준다."""
+        if not self.path or not 0 <= self.index + step < self.total:
+            return
+        self.index += step
+        self.show_page()
+        self.view.scroll_to(top=step > 0)
 
     def show_page(self):
         try:
             pm, self.index, self.total = render_page(self.path, self.index)
         except Exception as e:
-            self.set_message("미리보기 실패: " + type(e).__name__)
+            self.set_message("미리보기를 열 수 없습니다",
+                             "파일이 손상되었거나 열 수 없는 형식입니다 (" + type(e).__name__ + ")")
             return
         self.view.set_pixmap(pm)
         self.page_label.setText(f"{self.index + 1} / {self.total} 페이지")
@@ -313,7 +478,7 @@ class MainTab(QWidget):
         self.undo_button.clicked.connect(self.undo_clicked)
         add_row.addWidget(self.undo_button)
         layout.addLayout(add_row)
-        self.count_label = QLabel("불러온 PDF: 0개")
+        self.count_label = StatusLabel("불러온 PDF: 0개")
         layout.addWidget(self.count_label)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -333,6 +498,9 @@ class MainTab(QWidget):
         header.setStretchLastSection(True)
         for col, width in enumerate(COLUMN_WIDTHS):
             self.table.setColumnWidth(col, width)
+        # 법원 칸은 한글 8자('서울중앙지방법원')에 딱 맞게. 글꼴마다 폭이 달라 실제 글꼴로 잰다.
+        court_text = self.table.fontMetrics().horizontalAdvance("가" * COURT_COL_CHARS)
+        self.table.setColumnWidth(1 + INFO_KEYS.index("법원"), court_text + CELL_PADDING)
         self.table.currentCellChanged.connect(self.on_row_selected)
         self.table.itemChanged.connect(self.on_item_changed)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -351,19 +519,39 @@ class MainTab(QWidget):
         self.edit_label = QLabel("수정 통계(값은 저장하지 않음): 없음")
         layout.addWidget(self.edit_label)
 
+        # 아래쪽 작업 영역: 진행 글자 + 진행 막대 + 버튼을 흰 카드 하나로 묶는다
+        panel = QFrame()
+        panel.setObjectName("actionPanel")
+        panel.setStyleSheet(ACTION_PANEL_STYLE)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(14, 10, 14, 12)
+        panel_layout.setSpacing(8)
+        layout.addWidget(panel)
+
         self.state_label = QLabel("")
-        layout.addWidget(self.state_label)
+        self.state_label.setTextFormat(Qt.RichText)
+        panel_layout.addWidget(self.state_label)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setFormat("")
-        layout.addWidget(self.progress_bar)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setStyleSheet(PROGRESS_STYLE)
+        panel_layout.addWidget(self.progress_bar)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         self.analyze_button = QPushButton("분석")
         self.pause_button = QPushButton("일시중지")
         self.stop_button = QPushButton("중지")
         self.copy_button = QPushButton("정리 실행")
         self.exit_button = QPushButton("종료")
+        for button, role in ((self.analyze_button, "primary"), (self.copy_button, "primary"),
+                             (self.pause_button, "secondary"), (self.stop_button, "danger"),
+                             (self.exit_button, "secondary")):
+            button.setObjectName(role)          # 모양은 ACTION_PANEL_STYLE에서 정한다
+            button.setMinimumHeight(34)
+            button.setCursor(Qt.PointingHandCursor)
         self.analyze_button.clicked.connect(self.start_analysis)
         self.pause_button.clicked.connect(self.on_pause_clicked)
         self.stop_button.clicked.connect(self.on_stop_clicked)
@@ -374,7 +562,7 @@ class MainTab(QWidget):
         buttons.addWidget(self.stop_button, 1)
         buttons.addWidget(self.copy_button, 2)
         buttons.addWidget(self.exit_button, 1)
-        layout.addLayout(buttons)
+        panel_layout.addLayout(buttons)
         self.set_mode(None)
 
     # ----- 작업 상태에 따라 버튼·표 잠그기 -----
@@ -392,9 +580,10 @@ class MainTab(QWidget):
         self.pause_button.setEnabled(busy)
         self.stop_button.setEnabled(busy)
         self.pause_button.setText("일시중지")
-        self.progress_bar.setStyleSheet("")
+        self.progress_bar.setStyleSheet(PROGRESS_STYLE)
         if not busy:
             self.state_label.setText("")
+            self.state_label.hide()             # 작업이 없을 땐 빈 줄을 남기지 않는다
             self.clock.stop()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers if busy else EDIT_TRIGGERS)
 
@@ -430,25 +619,27 @@ class MainTab(QWidget):
         i, total = self.done_count, self.total_count
         noun = "분석" if self.mode == "analysis" else ("이동" if self.copy_move else "복사")
         if self.stopping:
-            text = f"⏹ 중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
+            text = f"중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
             color = "#b00020"
         elif self.pause_state == "requested":
-            text = (f"⏳ 일시중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
+            text = (f"일시중지 요청됨 - 지금 처리 중인 파일이 끝나면 멈춥니다 ({i}/{total} {noun} 완료)"
                     + self.time_text())
             color = "#c06000"
         elif self.pause_state == "paused":
-            text = (f"⏸ 일시중지됨 - {i}/{total} {noun} 완료, 남은 {total - i}개"
+            text = (f"일시중지됨 - {i}/{total} {noun} 완료, 남은 {total - i}개"
                     + self.time_text() + "  ([재개]를 누르면 이어서 진행합니다)")
             color = "#c06000"
         elif i == 0 and self.mode == "analysis":
-            text = ("▶ 분석 시작 중... (처음 한 번은 OCR 준비로 20~30초 걸립니다)"
+            text = ("분석 시작 중... (처음 한 번은 OCR 준비로 20~30초 걸립니다)"
                     " · 경과 " + fmt_duration(self.active))
             color = "#1a6b1a"
         else:
-            text = f"▶ {noun} 중 {i}/{total}" + self.time_text()
+            text = f"{noun} 중 {i}/{total}" + self.time_text()
             color = "#1a6b1a"
-        self.state_label.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 14px;")
-        self.state_label.setText(text)
+        # 글자는 진한 회색, 상태 색은 앞의 점(●)에만 준다
+        self.state_label.show()
+        self.state_label.setText(f"<span style='color:{color}; font-size:12pt;'>●</span>&nbsp;"
+                                 f"<span style='color:#333333; font-size:10.5pt;'>{escape(text)}</span>")
 
     def begin_progress(self, total):
         self.durations = []
@@ -501,10 +692,9 @@ class MainTab(QWidget):
         if count == 0:
             self.plans = []
             return
-        keys = ["법원", "사건번호", "사건명", "선고일", "유형"]
         rows = []
         for r in range(count):
-            data = {k: self.cell(r, 1 + i) for i, k in enumerate(keys)}
+            data = {k: self.cell(r, 1 + i) for i, k in enumerate(INFO_KEYS)}
             data["상태"] = self.cell(r, STATUS_COL)
             rows.append(data)
         names = [os.path.basename(p) for p in self.files]
@@ -521,6 +711,14 @@ class MainTab(QWidget):
                 if plan["reason"]:
                     tip += "\n" + plan["reason"]
                 item.setToolTip(tip)
+            # 사용자가 고친 줄인데도 정리할 수 없으면, 그 이유를 상태 칸에 바로 보여 준다
+            status = self.table.item(r, STATUS_COL)
+            if status is not None and status.text().startswith("사용자확인"):
+                text = "사용자확인"
+                if plan["action"] in ("review", "skip") and plan["reason"]:
+                    text += " (" + plan["reason"] + ")"
+                status.setText(text)
+                status.setToolTip(text)
         self._loading = was_loading
 
     # ----- 파일 불러오기 -----
@@ -547,7 +745,7 @@ class MainTab(QWidget):
                 row = self.table.rowCount()
                 self.table.insertRow(row)
                 self.table.setItem(row, 0, make_item(os.path.basename(pdf)))
-                for col in range(1, 6):
+                for col in range(1, 1 + len(INFO_KEYS)):
                     self.table.setItem(row, col, make_item("", True))
                 self.table.setItem(row, PLAN_FOLDER_COL, make_item(""))
                 self.table.setItem(row, PLAN_NAME_COL, make_item(""))
@@ -577,7 +775,7 @@ class MainTab(QWidget):
             self.table.removeRow(row)
             del self.files[row]
         self._loading = False
-        self.preview.set_message("표에서 파일을 선택하면 미리보기가 보입니다")
+        self.preview.set_message(*PREVIEW_HINT)
         self.count_label.setText(f"불러온 PDF: {len(self.files)}개")
         self.renumber()
         self.refresh_plan()
@@ -585,9 +783,6 @@ class MainTab(QWidget):
     # ----- 미리보기 -----
     def on_row_selected(self, row, col, prev_row, prev_col):
         if self._loading or row < 0 or row >= len(self.files):
-            return
-        if self.mode == "analysis":
-            self.preview.set_message("분석이 끝난 뒤 미리보기가 가능합니다")
             return
         self.preview.show_file(self.files[row])
 
@@ -603,6 +798,20 @@ class MainTab(QWidget):
             return
         row = item.row()
         self._loading = True
+        if item.column() == CASE_COL:
+            # '2026 가합 12345'처럼 띄어 써도 분류되게 공백을 없애고, 유형 칸도 새 사건번호로 다시 채운다.
+            # (예전에는 유형 칸이 비어 있는 채로 남아 정리 계획이 계속 '검토 필요'였다)
+            number = re.sub(r"\s+", "", item.text())
+            if number != item.text():
+                item.setText(number)
+            kind = classify(number)
+            if kind:
+                self.table.setItem(row, TYPE_COL, make_item(kind, editable=True))
+        elif item.column() == DATE_COL:
+            # '20260402', '2026.4.2', '2026 4 2' -> '2026-04-02'
+            date = normalize_date(item.text())
+            if date and date != item.text():
+                item.setText(date)
         self.table.setItem(row, STATUS_COL, make_item("사용자확인"))
         self.paint_row(row, QColor(220, 245, 220))
         self._loading = False
@@ -637,7 +846,7 @@ class MainTab(QWidget):
             self.pause_state = "running"
             self.worker.resume()
             self.pause_button.setText("일시중지")
-            self.progress_bar.setStyleSheet("")
+            self.progress_bar.setStyleSheet(PROGRESS_STYLE)
         self.refresh_state()
 
     def on_paused_now(self):
@@ -645,7 +854,7 @@ class MainTab(QWidget):
             self.pause_state = "paused"
             self.pause_button.setText("재개")
             self.pause_button.setEnabled(True)
-            self.progress_bar.setStyleSheet("QProgressBar::chunk { background-color: #e08a00; }")
+            self.progress_bar.setStyleSheet(PROGRESS_PAUSED_STYLE)
             self.refresh_state()
 
     def on_stop_clicked(self):
@@ -671,13 +880,28 @@ class MainTab(QWidget):
             waiting = sum(1 for r in range(self.table.rowCount())
                           if self.cell(r, STATUS_COL) == "대기")
             if stopped:
-                self.count_label.setText(
-                    f"분석 중지됨 ({self.done_count}개 분석, 소요 {elapsed}): 남은 {waiting}개는 "
-                    "'대기' 상태입니다. [분석]을 누르면 이어서 분석합니다")
+                self.count_label.show_box(
+                    "stopped", f"분석 중지됨 · {self.done_count}개 분석 · 걸린 시간 {elapsed}",
+                    f"남은 {waiting}개는 '대기' 상태입니다. [분석]을 누르면 이어서 분석합니다")
             else:
-                self.count_label.setText(
-                    f"분석 완료: 전체 {len(self.files)}개, 소요 {elapsed} "
-                    "(노랑=OCR 확인, 빨강=검토 필요, 초록=사용자확인)")
+                statuses = [self.cell(r, STATUS_COL) for r in range(self.table.rowCount())]
+                counts = [("바로 정리 가능", sum(s.startswith("정상") for s in statuses)),
+                          ("OCR 확인 권장(노랑)", sum(s.startswith("OCR") for s in statuses)),
+                          ("검토 필요(빨강)", sum(s.startswith("검토") for s in statuses)),
+                          ("오류", sum(s.startswith("오류") for s in statuses))]
+                badges = [("정리 가능", counts[0][1], "ok"), ("노랑", counts[1][1], "ocr"),
+                          ("빨강", counts[2][1], "review")]
+                if counts[3][1]:
+                    badges.append(("오류", counts[3][1], "review"))
+                self.count_label.show_box(
+                    "done", f"분석 완료 · 전체 {len(statuses)}개 · 총 걸린 시간 {elapsed}", badges=badges)
+                # 아이콘이 있는 알림창은 윈도우 알림음이 나서, 아이콘 없는 창으로 조용히 띄운다
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.NoIcon)
+                box.setWindowTitle("분석 완료")
+                box.setText(f"분석을 마쳤습니다.\n총 걸린 시간: {elapsed}\n\n전체 {len(statuses)}개\n"
+                            + "\n".join(f"· {name}: {n}개" for name, n in counts))
+                box.exec()
             return
 
         counts = self.copy_counts
@@ -689,14 +913,16 @@ class MainTab(QWidget):
         if counts["원본남음"]:
             summary += f"\n※ 복사는 됐지만 원본을 지우지 못한 파일 {counts['원본남음']}개 (원본이 그대로 있습니다)"
         if error:
-            self.count_label.setText(f"{verb} 중 오류가 났습니다")
+            self.count_label.show_box("error", f"{verb} 중 오류가 났습니다")
             QMessageBox.critical(self, "정리 실행", "정리를 시작하거나 진행하지 못했습니다.\n" + error)
             return
         if stopped:
-            self.count_label.setText(f"{verb} 중지됨: " + summary.replace("\n", " ") + f", 남은 {remaining}개 (소요 {elapsed})")
+            self.count_label.show_box("stopped", f"{verb} 중지됨 · 걸린 시간 {elapsed}",
+                                      summary.replace("\n", " ") + f", 남은 {remaining}개")
             text = f"중지했습니다.\n{summary}\n{verb}하지 않은 파일: {remaining}개"
         else:
-            self.count_label.setText(f"정리 완료: " + summary.replace("\n", " ") + f" (소요 {elapsed})")
+            self.count_label.show_box("done", f"정리 완료 · 총 걸린 시간 {elapsed}",
+                                      summary.replace("\n", " "))
             text = f"정리를 마쳤습니다.\n{summary}\n소요 시간: {elapsed}"
         text += f"\n\n저장 위치: {self.copy_root}\n기록 파일: {os.path.basename(self.copy_log)}"
         if self.copy_move:
@@ -742,8 +968,7 @@ class MainTab(QWidget):
         if path not in self.files:
             return
         row = self.files.index(path)
-        values = [info.get("법원") or "", info.get("사건번호") or "", info.get("사건명") or "",
-                  info.get("선고일") or "", info.get("유형") or ""]
+        values = [info.get(k) or "" for k in INFO_KEYS]
         self._loading = True
         for k, value in enumerate(values):
             self.table.setItem(row, 1 + k, make_item(value, True))
@@ -937,7 +1162,8 @@ class MainTab(QWidget):
 class MainWindow(QTabWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("판결문 자동정리기")
+        self.setTabBar(NoWheelTabBar())          # 휠로 '정리'/'설정' 탭이 바뀌지 않게
+        self.setWindowTitle(f"판결문 자동정리기 v{__version__}")
         self.resize(1300, 700)
         self.settings_tab = SettingsTab()
         self.main_tab = MainTab(self.settings_tab.get_settings)
@@ -957,6 +1183,7 @@ class MainWindow(QTabWidget):
 
 app = QApplication(sys.argv)
 app.setStyle("Fusion")
+app.setFont(QFont(UI_FONT, UI_FONT_SIZE))
 light = QPalette()
 light.setColor(QPalette.Window, QColor(240, 240, 240))
 light.setColor(QPalette.WindowText, QColor(0, 0, 0))
